@@ -50,6 +50,10 @@ export interface AllowanceState {
   refresh: () => void;
 }
 
+/** Re-reads after a wrap before its balance counts as short: ~30 s, about one Rootstock block. */
+const WRAP_SETTLE_RETRIES = 10;
+const WRAP_SETTLE_DELAY_MS = 3_000;
+
 function message(e: unknown): string {
   if (typeof e === "object" && e && "message" in e) {
     // Wallet errors arrive as multi-paragraph dumps; the first line is the part
@@ -229,10 +233,16 @@ export function useAllowance(args: AllowanceArgs): AllowanceState {
           await exec(fundingCalls([plan.steps[0]], targets)[0]!);
           onBalancesChanged?.();
           // Re-read both the funding legs and the balances: the approve and grant
-          // are planned against what the wrap actually left.
-          const after = await reread();
-          plan = planFunding(after, amount, ttlSeconds, Math.floor(Date.now() / 1000), await wrapSource());
-          if (plan.steps.some((s) => s.kind === "wrap")) throw new Error(t("{symbol} wrapped, but the balance is still short. Try again", { symbol: nativeSymbol ?? "" }));
+          // are planned against what the wrap actually left. The wallet's RPC can
+          // answer from a node a block or two behind the receipt, so a read that
+          // still shows the pre-wrap balance is retried before it counts as short.
+          for (let attempt = 0; ; attempt++) {
+            const after = await reread();
+            plan = planFunding(after, amount, ttlSeconds, Math.floor(Date.now() / 1000), await wrapSource());
+            if (!plan.steps.some((s) => s.kind === "wrap")) break;
+            if (attempt >= WRAP_SETTLE_RETRIES) throw new Error(t("{symbol} wrapped, but the balance is still short. Try again", { symbol: nativeSymbol ?? "" }));
+            await new Promise((r) => setTimeout(r, WRAP_SETTLE_DELAY_MS));
+          }
         }
         return fundingCalls(plan.steps, targets);
       }),
