@@ -14,7 +14,7 @@ import {
 } from "@1delta-x/sdk";
 import { decodeErrorResult, erc20Abi, formatUnits, type Address, type Hex } from "viem";
 
-import { previewBump, previewFill, type Chain } from "./chain";
+import { previewBump, previewFill, readHead, type Chain } from "./chain";
 import { VENUE_OKU, VENUE_SUSHI_V3, type Config, type RouteConfig, type RoutePath } from "./config";
 import type { FillOutcome } from "./filler";
 import { gasShape, GasRatios } from "./gasRatio";
@@ -72,6 +72,7 @@ import {
   type RouteClass,
 } from "./route";
 import { sanitize } from "./sanitize";
+import { classifyMiss, SourceHealth } from "./sourceHealth";
 import { buildNordsternPlan, fetchNordsternRoute, type NordsternQuote } from "./nordstern";
 import { buildSushiPlan, fetchSushiRoute, type SushiQuote } from "./sushi";
 import { awaitBySize, buildSwaptoxPlan, fetchSwaptoxRoute, SWAPTOX_ROUTER_ABI, type SwaptoxQuote } from "./swaptox";
@@ -174,6 +175,12 @@ export class RouteFiller {
   /** Our share of each fill's surplus after the solver's maker/protocol split, ppm. */
   private keepPpm = PPM;
   private readonly apiCalls: Record<ApiSource, number> = { sushi: 0, nordstern: 0, swaptox: 0 };
+  /**
+   * Every API route call's outcome, per source (./sourceHealth.ts): a miss is transient
+   * for the order, so this is the only place a source that is down shows. The engine
+   * shares one instance across its route strategies.
+   */
+  sourceHealth = new SourceHealth();
   /** When the SwaptoX router's `swapAddress(version)` was last read, and whether it was the pinned executor. */
   private swaptoxPin: { at: number; ok: boolean } | undefined;
   private readonly skipped = new Map<Hex, string>();
@@ -592,8 +599,12 @@ export class RouteFiller {
       rc.swaptox.enabled && admit("swaptox", rc.swaptox.maxPerSweep) ? swaptox() : undefined,
     ]);
     // SwaptoX last: on a tie (the same pools at the same output) Sushi / Nordstern keep the fill.
-    for (const v of [sushi, nordstern, sx]) {
+    const at = Date.now();
+    for (const [name, v] of [["sushi", sushi], ["nordstern", nordstern], ["swaptox", sx]] as const) {
       if (!v) continue;
+      // An answer we validated counts as a success even when its gas rules it out below.
+      if (v.ok) this.sourceHealth.record(name, "ok", at);
+      else this.sourceHealth.record(name, classifyMiss(v.reason), at, sanitize(v.reason));
       // A route whose fill could never be sent under MAX_ROUTE_GAS is not a candidate.
       if (v.ok && !apiRouteFits(v.gasUnits, rc.maxGas)) {
         const reason = `${v.source}: route gas ${v.gasUnits} (+ the fill) would exceed MAX_ROUTE_GAS ${rc.maxGas}`;
@@ -723,15 +734,7 @@ export class RouteFiller {
     const { cfg, chain, rc } = this;
     const { direct, native, itemFill } = cls;
     const now = Date.now();
-    // A direct SELL still decaying patches the LIVE owed into the route (task 05): the
-    // decay since the preview stays with us as input residue. That switches the solver
-    // to the typed callback, whose extra gas is part of the estimate the plan's floor
-    // is priced at (the re-price step below then works from the measured figure).
-    //    Only worth it when one block of decay beats the typed path's gas (decided in
-    //    step 3, once gas is priced in the output token): small tickets skip it.
     const nowSec = BigInt(Math.floor(now / 1000));
-    // An ITEM fill (executeItemFill) can honour no live patch (task 17): never one there.
-    const liveCandidate = !itemFill && patchesLiveOutput(order, direct, nowSec);
     // The token the route ends in: `legsOut[0]`'s, or WRBTC for a NATIVE order (task 30),
     // whose last hop pays the solver, which unwraps it and sends the maker the coin.
     const tokenOut = cls.tokenOut;
@@ -751,12 +754,26 @@ export class RouteFiller {
     // the pre-simulation estimate; the simulation then measures it for real.
     const permits: Permit2612[] = fillPermit ? [toSolverPermit(order.maker, fillPermit, cfg.settlement)] : [];
     const permitGas = permits.length > 0 ? PERMIT_IN_FILL_GAS : 0n;
-    const earlyGas = rc.gasEstimate + (liveCandidate ? TYPED_CALLBACK_GAS : 0n) + permitGas + nativeGas;
 
     // 0. Fills per hour, the gas-price ceiling, and a cheap early look at the shared
     //    gas budget (the binding check is against the final gas LIMIT, step 7).
     if (this.budget.remaining(ROUTE_FILLS, now) < 1n) return this.skip(orderHash, "hourly fill budget exhausted");
-    const gasPrice = await chain.pub.getGasPrice();
+    const [gasPrice, head] = await Promise.all([chain.pub.getGasPrice(), readHead(chain.pub)]);
+    // A direct SELL still decaying patches the LIVE owed into the route (task 05): the
+    // decay since the preview stays with us as input residue. That switches the solver
+    // to the typed callback, whose extra gas is part of the estimate the plan's floor
+    // is priced at (the re-price step below then works from the measured figure).
+    //    Only worth it when one block of decay beats the typed path's gas (decided in
+    //    step 3, once gas is priced in the output token): small tickets skip it.
+    //    "Still decaying" is judged at the PREVIEW's clock — the latest block's
+    //    timestamp, up to ~30 s behind the wall clock — not at `Date.now()`: in the
+    //    auction's last block the wall clock is past the end while the preview still
+    //    prices a tick above it, and a non-live plan would pay that previewed owed where
+    //    core demands the (lower) end tick. Without a block read: the wall clock.
+    const previewSec = head?.timestamp ?? nowSec;
+    // An ITEM fill (executeItemFill) can honour no live patch (task 17): never one there.
+    const liveCandidate = !itemFill && patchesLiveOutput(order, direct, previewSec);
+    const earlyGas = rc.gasEstimate + (liveCandidate ? TYPED_CALLBACK_GAS : 0n) + permitGas + nativeGas;
     const priceErr = this.guard.checkGasPrice(gasPrice);
     if (priceErr) return this.skip(orderHash, priceErr);
     const early = this.guard.gasRoom(gasPrice * earlyGas, now);
@@ -828,7 +845,7 @@ export class RouteFiller {
       liveOut = true;
     } else if (liveCandidate) {
       const typedOut = await gasOutAt(pricedGas(TYPED_CALLBACK_GAS));
-      liveOut = typedOut !== undefined && liveDecayPerBlock(order, owed, nowSec) > typedOut;
+      liveOut = typedOut !== undefined && liveDecayPerBlock(order, owed, previewSec) > typedOut;
     }
     // The pre-simulation estimate per plan kind (a pool plan skips the sandbox; each
     // extra pool hop adds POOL_HOP_GAS), with the typed path's and the in-fill permit's

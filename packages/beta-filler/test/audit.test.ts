@@ -874,10 +874,10 @@ describe("task 08: the route plan carries the filler's on-chain bump floor", () 
 });
 
 describe("task 05: a direct SELL still decaying patches the live owed; the typed gas is priced", () => {
-  const directEntry = (decaying: boolean, end = 895_000_000n) => {
+  const directEntry = (decaying: boolean, end = 895_000_000n, startedAgo = 10) => {
     const now = Math.floor(Date.now() / 1000);
     const ord = order({
-      timing: withDeltaVerifyOutputs(packTiming(now - 10, 60, 0)),
+      timing: withDeltaVerifyOutputs(packTiming(now - startedAgo, 60, 0)),
       exclusiveFiller: SOLVER,
       legsOut: [{ token: ROOTSTOCK.usdt0, start: 905_000_000n, end: decaying ? end : 0n, recipient: zeroAddress }],
     });
@@ -921,6 +921,41 @@ describe("task 05: a direct SELL still decaying patches the live owed; the typed
     const { rf } = routeFiller({}, chain);
     expect((await rf.consider(entry() as never)).status).toBe("pending");
     expect(planFields(sent[0]!.data).amountOutOffset).toBe(NO_PATCH);
+  });
+
+  // The auction's LAST block (amount-mismatch review 2026-10-19): the wall clock is 5 s
+  // past the decay's end, but the latest block — the one the preview is priced at — is
+  // 20 s before it. The preview's owed is a tick above the end; core, mining the fill
+  // later, demands the end tick. Gated on the wall clock the plan went non-live and paid
+  // the previewed owed (an overpay of up to one block of decay); gated on the preview
+  // block's timestamp it patches the live owed.
+  const withHead = (chain: unknown, timestamp: bigint | undefined) => {
+    (chain as { pub: Record<string, unknown> }).pub.getBlock = async () => ({ number: 1_000n, timestamp });
+    return chain;
+  };
+  it("last block: the wall clock is past the decay's end, the preview block is not -> the live patch (block timestamp gates)", async () => {
+    const now = BigInt(Math.floor(Date.now() / 1000));
+    const { chain, sent } = fakeChain({ simGas: 200_000n, receipt: "success" });
+    const { rf, cfg, logs } = routeFiller({}, withHead(chain, now - 25n)); // end = now - 5
+    expect((await rf.consider(directEntry(true, 895_000_000n, 65) as never)).status).toBe("pending");
+    expect(planFields(sent[0]!.data).amountOutOffset).toBe(32n);
+    expect(sent[0]!.gas).toBe(R(poolEstimate(cfg) + TYPED_CALLBACK_GAS));
+    expect(logs.some((l) => l.includes("direct+live"))).toBe(true);
+  });
+  it("the same order with the preview block past the end too: NO_PATCH (nothing left to decay)", async () => {
+    const now = BigInt(Math.floor(Date.now() / 1000));
+    const { chain, sent } = fakeChain({ simGas: 200_000n, receipt: "success" });
+    const { rf } = routeFiller({}, withHead(chain, now - 2n));
+    expect((await rf.consider(directEntry(true, 895_000_000n, 65) as never)).status).toBe("pending");
+    expect(planFields(sent[0]!.data).amountOutOffset).toBe(NO_PATCH);
+  });
+  it("no block timestamp (no getBlock, or a block without one): falls back to the wall clock", async () => {
+    const a = fakeChain({ simGas: 200_000n, receipt: "success" });
+    expect((await routeFiller({}, a.chain).rf.consider(directEntry(true, 895_000_000n, 65) as never)).status).toBe("pending");
+    expect(planFields(a.sent[0]!.data).amountOutOffset).toBe(NO_PATCH);
+    const b = fakeChain({ simGas: 200_000n, receipt: "success" });
+    expect((await routeFiller({}, withHead(b.chain, undefined)).rf.consider(directEntry(true, 895_000_000n, 30) as never)).status).toBe("pending");
+    expect(planFields(b.sent[0]!.data).amountOutOffset).toBe(32n); // still decaying on the wall clock
   });
 });
 

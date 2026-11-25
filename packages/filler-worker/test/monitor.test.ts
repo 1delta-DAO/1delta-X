@@ -1,3 +1,4 @@
+import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { beforeEach, describe, expect, it } from "vitest";
 
 import { Alerter, emptyAlertState } from "../src/alerts";
@@ -124,6 +125,45 @@ describe("orderbook health (B3d)", () => {
     } finally {
       setDeps(testDeps);
     }
+  });
+});
+
+describe("API route sources: counted on /health, alerted after an hour of failing every call (task 32 part 3 item 6)", () => {
+  /** Record a call outcome on the DO's live engine, at the worker's clock. */
+  const record = (stub: ReturnType<typeof freshFiller>, source: string, outcome: "ok" | "timeout" | "error", reason?: string) =>
+    runInDurableObject(stub, async (instance) => {
+      const engine = await (instance as unknown as { getEngine: () => Promise<{ sourceHealth: { record: (s: string, o: string, n: number, r?: string) => void } }> }).getEngine();
+      engine.sourceHealth.record(source, outcome, testDeps.now!(), reason);
+    });
+
+  it("per-source counts on /health; a source failing every call for an hour alerts once, survives an eviction, and clears on a success", { timeout: 20_000 }, async () => {
+    const stub = freshFiller();
+    await tick(stub);
+    await record(stub, "sushi", "ok");
+    await record(stub, "nordstern", "error", "nordstern: HTTP 502");
+    const h = (await doCall(stub, "GET", "/health")).body as Record<string, any>;
+    expect(h.apiSources).toMatchObject({ sushi: { ok: 1, timeout: 0, error: 0, down: false }, nordstern: { ok: 0, error: 1, down: false } });
+    expect(JSON.stringify(h)).not.toMatch(/HTTP 502/); // reasons stay off the public endpoint
+    // Every Nordstern call for the next hour fails (a timeout among them).
+    for (const [min, outcome] of [[20, "error"], [40, "timeout"], [60, "error"]] as const) {
+      world.offset = min * 60_000;
+      await record(stub, "nordstern", outcome, outcome === "timeout" ? "nordstern: signal timed out" : "nordstern: HTTP 502");
+      await tick(stub);
+    }
+    expect(alertsMatching(/route source nordstern has failed every call for 60 min \(4 calls; last: nordstern: HTTP 502\)/)).toHaveLength(1);
+    expect(alertsMatching(/route source sushi/)).toHaveLength(0);
+    const st = (await doCall(stub, "GET", "/status")).body as Record<string, any>;
+    expect(st.apiSources.nordstern).toMatchObject({ error: 3, timeout: 1, down: true, lastError: "nordstern: HTTP 502" });
+    // The outage clock is kept with the worker state: an evicted DO still knows (an eviction takes a few seconds here).
+    await evictDurableObject(stub);
+    await tick(stub);
+    expect(((await doCall(stub, "GET", "/health")).body as Record<string, any>).apiSources.nordstern).toMatchObject({ down: true, failsSinceOk: 4 });
+    // It answers again: no longer down, no further alert.
+    world.offset = 61 * 60_000;
+    await record(stub, "nordstern", "ok");
+    await tick(stub);
+    expect(((await doCall(stub, "GET", "/health")).body as Record<string, any>).apiSources.nordstern).toMatchObject({ ok: 1, down: false, failingSince: null });
+    expect(alertsMatching(/route source nordstern/)).toHaveLength(1);
   });
 });
 

@@ -16,7 +16,7 @@ import { RaffleNotice } from "./components/Raffle";
 import { promotionRunsOn } from "./config/promotion";
 import { TermsLink } from "./components/TermsLink";
 import { chainById, chainLabel } from "./config/chains";
-import { deploymentFor, exclusivityForMarket, nativeOutFor, solverForMarket, type NativeOutShape } from "./config/deployments";
+import { deploymentFor, exclusivityForMarket, nativeOutFor, signedDelivery, solverForMarket, type NativeOutShape } from "./config/deployments";
 import { marketById, pairsWith, pinnedToken, symbolsOn, wrappedNativeSymbol } from "./config/markets";
 import { BETA_TOTAL_FILL_CAP_USD, betaCapFor, capCheck, capLimitsNote, openUsd } from "./lib/betaCap";
 import { useChainPools } from "./hooks/useChainPools";
@@ -644,8 +644,10 @@ export default function App() {
         orders?: number;
         signedSlices?: number;
         kind: "market" | "limit" | "twap";
-        /** Sign plain PULL delivery whatever the market's default: the filler's quote was its inventory's (the RIF rail). */
+        /** Sign PULL delivery whatever the market's default: the filler's `auto` quote came back pull. */
         pull?: boolean;
+        /** The quote's strategy: a `route` pull quote signs the solver's soft window, an `inventory` one plain pull (config/deploymentConfig.ts `signedDelivery`). */
+        quoteStrategy?: string;
         /** Receive the raw native coin: the NativeBalance view (direct) or the NativeUnwrapModule shape (pull). */
         nativeOut?: NativeOutShape | undefined;
       },
@@ -686,16 +688,18 @@ export default function App() {
       });
       const raw = balanceWei(paySymbol);
 
+      // The module shape is pull (no solver, no window); the NativeBalance shape keeps the
+      // market's DIRECT solver — the one that unwraps and sends the coin. Pull markets: the
+      // solver's soft window, then open to all (B13). A quote that came back PULL: plain
+      // pull for the inventory, the quoting solver's window for the route (task 32).
+      const delivery = signedDelivery(deployment, spec.marketId, { pull: spec.pull, quoteStrategy: spec.quoteStrategy, nativeOut: spec.nativeOut });
       const draft = buildOrder({
         maker: wallet.address,
         side: spec.side,
         pay,
         recv,
-        // The module shape is pull (no solver, no window); the NativeBalance shape keeps the
-        // market's DIRECT solver — the one that unwraps and sends the coin.
-        solver: spec.pull || (spec.nativeOut && "module" in spec.nativeOut) ? zeroAddress : solverForMarket(deployment, spec.marketId),
-        // Pull markets: the solver's ~2-block soft window, then open to all (B13).
-        exclusivity: spec.pull || spec.nativeOut ? undefined : exclusivityForMarket(deployment, spec.marketId),
+        solver: delivery.solver,
+        exclusivity: delivery.exclusivity,
         ...(spec.nativeOut ? { nativeOut: spec.nativeOut } : {}),
         amountIn: spec.amountIn,
         targetOut: spec.targetOut,
@@ -737,11 +741,14 @@ export default function App() {
       // The delivery the quote was priced for: an `auto` request may come back PULL (the
       // filler's inventory beat its route), and the order must then be signed as pull.
       let pull = false;
+      // …and which strategy priced it: a ROUTE pull quote signs the solver's window.
+      let quoteStrategy: string | undefined;
       if (plan.kind === "market" && quoteReq) {
         const fresh = await marketQuote.refresh();
         plan = planWith(termsOf(fresh)) ?? plan;
         quoted = !!plan.quoted;
         pull = quoted && quoteReq.delivery === "auto" && fresh?.delivery === "pull";
+        if (pull) quoteStrategy = fresh?.strategy;
       }
       const undeployed = deployment === null ? t(" · domain not deployed") : "";
       const spec: SliceSpec = {
@@ -798,7 +805,7 @@ export default function App() {
       // signature behind it, so a declined or failed signature leaves no
       // phantom trade in the history (G-TS_SIGN-3, G-TS_SIGN-15).
       const nativeOut = nativeOutActive ? nativeOutShape : undefined;
-      let signed = await signDraft({ ...spec, marketId, side, kind: plan.kind, pull, nativeOut });
+      let signed = await signDraft({ ...spec, marketId, side, kind: plan.kind, pull, quoteStrategy, nativeOut });
       // Gasless funding: a second prompt, the ERC-2612 permit for exactly this order's
       // input, valid until the order's own expiry. It rides with the order to the book.
       if (gaslessActive && deployment && wallet.address && signer && wallet.provider && payMeta.address) {

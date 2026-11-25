@@ -30,6 +30,7 @@ import {
 } from "@1delta-x/sdk";
 import { hashTypedData, isAddress, type Address, type Hex } from "viem";
 
+import { checkBetaCap, needsPrices, PriceCache, type CapContext, type UsdTable } from "./betaCap";
 import { readCappedBytes } from "./body";
 import { orderFromCalldata } from "./calldata";
 import { decodeReceiptLogs, type ChainLog, type ChainReader, type WorkerChainEvent } from "./chain";
@@ -61,6 +62,8 @@ export interface CoreDeps {
   nowMs: () => number;
   /** ERC-1271 `isValidSignature(hash, sig)` on `signer` — the prize draw's contract-wallet path. Absent = EOA only. */
   isValidSignature?: (signer: Address, hash: Hex, signature: Hex) => Promise<boolean>;
+  /** USD prices for the pre-audit cap (src/betaCap.ts; Sushi's price API in production). Absent = stables only. */
+  usdPrices?: () => Promise<UsdTable>;
 }
 
 const MAX_PAGE = 500;
@@ -348,6 +351,14 @@ export class OrderBookCore {
     }
     if (!res.ok) return json({ error: res.reason ?? "rejected", orderHash: res.orderHash }, 422);
 
+    // The pre-audit cap's prices (only fetched when a leg of this order, or of the maker's
+    // open orders, is not a $1 stable). Read before the bill: the check itself runs in admit.
+    const capCtx = await this.capContext(announce.order);
+    // Refused over the cap BEFORE the bill (the maker pays only for an order the book
+    // takes); admit re-checks it against the state after the awaits.
+    const capped = checkBetaCap(this.cfg.betaCapUsd, announce.order, this.openOrdersOf(announce.order.maker.toLowerCase()), capCtx);
+    if (!capped.ok) return json({ error: capped.reason }, 422);
+
     // The maker is billed only for an order the book takes, once per order (see orderbook-server).
     const billed = this.bill(`o:${orderHash}`, announce.order.maker, ROUTE_COST.write);
     if (billed) return billed;
@@ -355,9 +366,54 @@ export class OrderBookCore {
     // Synchronous from here: the caps are re-checked against the state AFTER the
     // awaits above, where another request may have run (DO output/input gates do
     // not hold across an outbound fetch).
-    const admitted = this.admit(orderHash, announce, canonical, res.state);
+    const admitted = this.admit(orderHash, announce, canonical, res.state, capCtx);
     if (!admitted.ok) return json({ error: admitted.reason ?? "rejected" }, admitted.capacity ? 503 : 422);
     return json({ orderHash }, 202);
+  }
+
+  private capBase(prices: UsdTable): CapContext {
+    return { chainId: this.cfg.chain.chainId, prices, ...(this.cfg.nativeBalance ? { nativeBalance: this.cfg.nativeBalance } : {}) };
+  }
+
+  private priceCache: PriceCache | undefined;
+
+  /** The cap's pricing context for `order` (+ the maker's open orders); prices only fetched when a non-stable leg needs them. */
+  private async capContext(order: Order): Promise<CapContext> {
+    const base = this.capBase({});
+    if (!(this.cfg.betaCapUsd > 0) || !this.deps.usdPrices) return base;
+    const all = [order, ...this.openOrdersOf(order.maker.toLowerCase()).map((o) => o.order)];
+    if (!all.some((o) => needsPrices(o, base))) return base;
+    this.priceCache ??= new PriceCache(this.deps.usdPrices);
+    return this.capBase(await this.priceCache.get(this.deps.nowMs()));
+  }
+
+  /**
+   * The maker's OPEN orders for the cap: every live one not yet expired, with its filled
+   * counter, plus the SOFT-cancelled ones (off the book, still fillable on-chain until
+   * expiry: their tombstone runs that long), with the filled amount their grave recorded.
+   * An order filled or expired since is not open (its grave says `filled`, its tombstone lapsed).
+   */
+  private openOrdersOf(maker: string): Array<{ order: Order; filled: bigint | null }> {
+    const now = this.deps.now();
+    const out: Array<{ order: Order; filled: bigint | null }> = [];
+    for (const r of this.sql.exec<{ announce: string; filled: string | null }>(`SELECT announce, filled FROM orders WHERE maker = ? AND expiry > ?`, maker, now).toArray()) {
+      out.push({ order: parseAnnounce(r.announce).order, filled: r.filled === null ? null : BigInt(r.filled) });
+    }
+    const soft = this.sql
+      .exec<{ announce: string; summary: string }>(
+        `SELECT g.announce AS announce, g.summary AS summary FROM soft_cancels s JOIN graves g ON g.hash = s.hash
+         WHERE s.maker = ? AND s.pending = 0 AND s.until > ? AND g.reason = 'soft-cancelled'`,
+        maker,
+        now,
+      )
+      .toArray();
+    for (const r of soft) {
+      const order = parseAnnounce(r.announce).order;
+      if (Number(order.expiry) <= now) continue;
+      const f = (JSON.parse(r.summary) as { filledAmount?: string | null }).filledAmount;
+      out.push({ order, filled: typeof f === "string" && /^[0-9]+$/.test(f) ? BigInt(f) : null });
+    }
+    return out;
   }
 
   private isLive(hash: string): boolean {
@@ -416,7 +472,7 @@ export class OrderBookCore {
     return this.sql.exec<{ hash: string }>(`SELECT hash FROM orders WHERE maker = ? ORDER BY expiry DESC, hash ASC LIMIT 1`, top.maker).toArray()[0]?.hash;
   }
 
-  private admit(hash: string, announce: OrderAnnounce, canonical: string, state?: Layer2Result): AdmissionVerdict {
+  private admit(hash: string, announce: OrderAnnounce, canonical: string, state?: Layer2Result, capCtx?: CapContext): AdmissionVerdict {
     if (this.isLive(hash)) return { ok: true };
     const order = announce.order;
     const maker = order.maker.toLowerCase();
@@ -425,6 +481,9 @@ export class OrderBookCore {
       this.sql.exec(`UPDATE soft_cancels SET until = MAX(until, ?) WHERE hash = ? AND maker = ?`, secs(order.expiry), hash, maker);
       return { ok: false, reason: "order was soft-cancelled by its maker" };
     }
+    // PRE-AUDIT CAPS (src/betaCap.ts): per order and per wallet's open orders, the app's rule.
+    const cap = checkBetaCap(this.cfg.betaCapUsd, order, this.openOrdersOf(maker), capCtx ?? this.capBase({}));
+    if (!cap.ok) return { ok: false, reason: cap.reason };
     const policy = this.cfg.admission;
     if (policy.maxOrdersPerMaker > 0 && this.makerCount(maker) >= policy.maxOrdersPerMaker) {
       return { ok: false, reason: `maker is at its order limit (${policy.maxOrdersPerMaker})`, capacity: true };
