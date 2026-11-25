@@ -72,6 +72,7 @@ import {
   type RouteClass,
 } from "./route";
 import { sanitize } from "./sanitize";
+import { classifyMiss, SourceHealth } from "./sourceHealth";
 import { buildNordsternPlan, fetchNordsternRoute, type NordsternQuote } from "./nordstern";
 import { buildSushiPlan, fetchSushiRoute, type SushiQuote } from "./sushi";
 import { awaitBySize, buildSwaptoxPlan, fetchSwaptoxRoute, SWAPTOX_ROUTER_ABI, type SwaptoxQuote } from "./swaptox";
@@ -174,6 +175,12 @@ export class RouteFiller {
   /** Our share of each fill's surplus after the solver's maker/protocol split, ppm. */
   private keepPpm = PPM;
   private readonly apiCalls: Record<ApiSource, number> = { sushi: 0, nordstern: 0, swaptox: 0 };
+  /**
+   * Every API route call's outcome, per source (./sourceHealth.ts): a miss is transient
+   * for the order, so this is the only place a source that is down shows. The engine
+   * shares one instance across its route strategies.
+   */
+  sourceHealth = new SourceHealth();
   /** When the SwaptoX router's `swapAddress(version)` was last read, and whether it was the pinned executor. */
   private swaptoxPin: { at: number; ok: boolean } | undefined;
   private readonly skipped = new Map<Hex, string>();
@@ -592,8 +599,12 @@ export class RouteFiller {
       rc.swaptox.enabled && admit("swaptox", rc.swaptox.maxPerSweep) ? swaptox() : undefined,
     ]);
     // SwaptoX last: on a tie (the same pools at the same output) Sushi / Nordstern keep the fill.
-    for (const v of [sushi, nordstern, sx]) {
+    const at = Date.now();
+    for (const [name, v] of [["sushi", sushi], ["nordstern", nordstern], ["swaptox", sx]] as const) {
       if (!v) continue;
+      // An answer we validated counts as a success even when its gas rules it out below.
+      if (v.ok) this.sourceHealth.record(name, "ok", at);
+      else this.sourceHealth.record(name, classifyMiss(v.reason), at, sanitize(v.reason));
       // A route whose fill could never be sent under MAX_ROUTE_GAS is not a candidate.
       if (v.ok && !apiRouteFits(v.gasUnits, rc.maxGas)) {
         const reason = `${v.source}: route gas ${v.gasUnits} (+ the fill) would exceed MAX_ROUTE_GAS ${rc.maxGas}`;

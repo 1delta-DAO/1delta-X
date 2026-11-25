@@ -227,7 +227,7 @@ Each item stands alone; check that it is still open before starting it.
    on sells from ~$2.5k, but the EOA held ~1,583 RIF (~$76), so large RIF buys quote
    through swaps. Decide the float (≈ 20k RIF covers the $1k ticket cap), or the relayed
    redemption flow (no float, ~30 s settlement).
-6. [ ] **API route sources fail silently.** Nordstern answered HTTP 502 for a whole day
+6. [x] **API route sources fail silently.** Nordstern answered HTTP 502 for a whole day
    (2026-11-24/25) and nothing alerted; quotes just lost the source. Count per-source
    successes, timeouts and errors, expose them on `/health`, and alert when a source has
    failed every call for an hour.

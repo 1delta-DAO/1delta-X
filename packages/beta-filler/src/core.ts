@@ -16,4 +16,5 @@ export type { RebalanceOutcome, RebalanceState } from "./rebalance";
 export { ROUTE_FILLS } from "./routeFiller";
 export { netQuote, parseQuoteRequest, quoteMatches, quoteMarkets, quoteToJson, QuoteBook, Quoter, MAX_QUOTES, type Delivery, type IssuedQuote, type QuoteRequest, type QuoteResult } from "./quote";
 export { sanitize } from "./sanitize";
+export { SourceHealth, SOURCE_DOWN_MS, SOURCE_WINDOW_MS, type SourceHealthJson, type SourceStats } from "./sourceHealth";
 export { MemoryStateStore, STATE_KEY, type FillerState, type RecentEvent, type StateStore } from "./state";

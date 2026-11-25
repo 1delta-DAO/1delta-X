@@ -725,6 +725,25 @@ describe("dual aggregator (2026-10-11): Sushi + Nordstern compete with Oku on PU
     expect(p.ok && p.quote.route).toMatchObject({ source: "oku", hops: 1 });
   });
 
+  it("every API call is counted per source (successes, timeouts, errors) on the engine's SourceHealth (task 32 part 3 item 6)", async () => {
+    apis({ sushiOut: 1_000_500_000n, nordOut: 1_001_000_000n });
+    const { chain } = fake();
+    const e = await Engine.create({ cfg: loadConfig(DUAL), chain, store: new MemoryStateStore(), log: () => {} });
+    expect((await e.quote(sellReq())).ok).toBe(true);
+    // A Nordstern outage (HTTP 502) and a Sushi call that never answers in time: both still quote on Oku.
+    vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+      if (new URL(String(input)).host === "api.nordstern.finance") return new Response("bad gateway", { status: 502 });
+      throw new DOMException("The operation was aborted due to timeout", "TimeoutError");
+    }));
+    const p = await e.quote(sellReq({ amountIn: 2n * 10n ** 16n }));
+    expect(p.ok && p.quote.route).toMatchObject({ source: "oku" });
+    const h = e.sourceHealth.snapshot(Date.now());
+    expect(h.sushi).toMatchObject({ ok: 1, timeout: 1, error: 0, failsSinceOk: 1, down: false });
+    expect(h.nordstern).toMatchObject({ ok: 1, timeout: 0, error: 1, failsSinceOk: 1, down: false });
+    expect(h.swaptox).toBeUndefined(); // disabled: never called, never counted
+    expect(e.sourceHealth.lastErrors().nordstern).toMatch(/HTTP 502/);
+  });
+
   it("fill: a pull order routes through the Nordstern guard — NO amount patch, floor = owed + gas, guard floor ≥ that", async () => {
     apis({ sushiOut: 1_000_500_000n, nordOut: 1_001_000_000n });
     const { chain, w } = fake();

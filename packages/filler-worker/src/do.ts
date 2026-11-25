@@ -18,6 +18,7 @@ import {
   type EngineEvent,
   type StateStore,
   type RecentEvent,
+  type SourceHealthJson,
   type TickReport,
 } from "@1delta-x/beta-filler/core";
 import { formatEther, type Address } from "viem";
@@ -74,6 +75,8 @@ export interface WorkerState {
   bookHealth?: BookHealthView;
   /** Since when the orderbook reported no alarm at all (`lastAlarm: null`), ms. */
   bookNoAlarmSince?: number;
+  /** The API route sources' call outcomes (engine.sourceHealth), carried across DO restarts and engine rebuilds. */
+  sourceHealth?: SourceHealthJson;
 }
 
 /** What the monitor keeps of the orderbook's /health. */
@@ -258,6 +261,9 @@ export class FillerDO extends DurableObject<Env> {
     }) as typeof fetch;
     const chain = deps.makeChain(cfg, { fetchFn, count });
     const engine = await Engine.create({ cfg, chain, store: this.store, log: this.log, now: () => deps.now(), onEvent: (e) => this.onEvent(e) });
+    // The API sources' outage clock survives an eviction or a dry-run rebuild.
+    const savedHealth = (this.ws ?? (await this.ctx.storage.get<WorkerState>(WORKER_KEY)))?.sourceHealth;
+    if (savedHealth) engine.sourceHealth.load(savedHealth);
     // PRE-AUDIT TOTAL FILL CAP: seed the filled total once from the fill log (later fills add to it in the engine).
     if (engine.filledTotalUsd6 === undefined) {
       let total = 0n;
@@ -455,6 +461,17 @@ export class FillerDO extends DurableObject<Env> {
     if (!a || !wcfg) return;
     const ac = wcfg.alerts;
     const now = deps.now();
+    // API route sources (Sushi, Nordstern, SwaptoX): a miss is transient for the order,
+    // so this alert is the only thing that notices a source that is down. Independent
+    // of the filler's RPC; `/quote` calls count too.
+    ws.sourceHealth = engine.sourceHealth.toJSON();
+    for (const d of engine.sourceHealth.down(now)) {
+      await a.raise(
+        `source-down:${d.source}`,
+        `route source ${d.source} has failed every call for ${Math.round((now - d.since) / 60_000)} min (${d.calls} calls; last: ${d.lastError ?? "?"}) — fills and quotes go without it`,
+        now,
+      );
+    }
     if (ws.rpcErrorStreak >= ac.rpcErrorStreak) await a.raise("rpc", `RPC failing for ${ws.rpcErrorStreak} consecutive ticks (${summary.errors[summary.errors.length - 1] ?? "?"})`, now);
     if (ws.intakeErrorStreak >= ac.rpcErrorStreak) await a.raise("intake", `orderbook intake failing for ${ws.intakeErrorStreak} consecutive ticks`, now);
     // Independent of the filler's own RPC: checked on failing ticks too.
@@ -609,7 +626,9 @@ export class FillerDO extends DurableObject<Env> {
         const cap = engine
           ? { totalFilledUsd: Number(engine.filledTotalUsd6 ?? 0n) / 1e6, totalFillCapUsd: Number(engine.cfg.policy.totalFillCapUsd6) / 1e6, totalCapReached: engine.totalCapReached }
           : {};
-        return json({ ok: age !== null && age <= limit, lastTickAgeSeconds: age, ...cap });
+        // Per API route source over the last hour: successes / timeouts / errors (counts only, no reasons: /status has those).
+        const sources = engine ? { apiSources: engine.sourceHealth.snapshot(deps.now()) } : {};
+        return json({ ok: age !== null && age <= limit, lastTickAgeSeconds: age, ...cap, ...sources });
       }
       if (path === "/quote" && method === "POST") return await this.quote(request);
       if (path === "/status" && method === "GET") return json(await this.status());
@@ -809,6 +828,12 @@ export class FillerDO extends DurableObject<Env> {
         ? (({ raw, ...rest }) => ({ ...rest, rawKept: !!raw, ageSeconds: Math.round((now - p.sentAt) / 1000), sentAt: new Date(p.sentAt).toISOString() }))(p)
         : null,
       mocRedemption: moc ? { opId: moc.opId.toString(), ageSeconds: Math.round(moc.ageMs / 1000) } : null,
+      apiSources: Object.fromEntries(
+        Object.entries(engine.sourceHealth.snapshot(now)).map(([k, v]) => {
+          const last = engine.sourceHealth.lastErrors()[k];
+          return [k, { ...v, ...(last !== undefined ? { lastError: redact(last, rpcUrls(this.env)) } : {}) }];
+        }),
+      ),
       rifRail:
         cfg.policy.sellRif || cfg.policy.buyRif
           ? {

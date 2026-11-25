@@ -12,6 +12,7 @@ import { QuoteBook, Quoter, type QuoteRequest, type QuoteResult } from "./quote"
 import { Rebalancer, type RebalanceOutcome } from "./rebalance";
 import { SPOT_BUDGET_KEY, SpotFiller } from "./spot";
 import { ROUTE_FILLS, RouteFiller } from "./routeFiller";
+import { SourceHealth } from "./sourceHealth";
 import { sanitize } from "./sanitize";
 import { STATE_KEY, type FillerState, type RecentEvent, type StateStore } from "./state";
 import { fillUsd6 } from "./totalCap";
@@ -144,6 +145,8 @@ export class Engine {
   /** Indicative quotes issued (./quote.ts) — an order signed from one is gated without the haircut. */
   readonly quotes: QuoteBook;
   readonly quoter: Quoter;
+  /** API route sources' call outcomes (./sourceHealth.ts), shared by every route strategy; the host reports and alerts on it. */
+  readonly sourceHealth = new SourceHealth();
   readonly strategies: Strategy[] = [];
   private cursor: string | undefined;
   private recentEvents: RecentEvent[];
@@ -198,11 +201,13 @@ export class Engine {
       for (const legacy of cfg.route!.legacySolvers) {
         const l = new RouteFiller({ ...cfg, route: legacyRouteConfig(cfg.route!, legacy) }, chain, this.routeBudget, log, mark, this.guard, this.gasRatios);
         l.restoreGraph(state.poolGraph);
+        l.sourceHealth = this.sourceHealth;
         this.legacyRoutes.push(l);
         this.strategies.push({ name: "route", consider: (e) => l.consider(e), accepts: (e) => l.accepts(e), beginSweep: () => l.beginSweep() });
       }
       const r = new RouteFiller(cfg, chain, this.routeBudget, log, mark, this.guard, this.gasRatios, this.quotes);
       r.restoreGraph(state.poolGraph);
+      r.sourceHealth = this.sourceHealth;
       this.route = r;
       this.strategies.push({ name: "route", consider: (e) => r.consider(e), accepts: (e) => r.accepts(e), beginSweep: () => r.beginSweep() });
     }

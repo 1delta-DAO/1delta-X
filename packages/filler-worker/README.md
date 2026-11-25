@@ -145,7 +145,7 @@ With no `ADMIN_TOKEN` set, every admin route is refused.
 | `POST /dry-run` `{"on": true\|false}` | runtime override of `DRY_RUN`, persisted in the DO |
 | `POST /tick` | run a tick now (joins the running one if any) |
 | `GET /fills?limit=&since=&kind=&status=&format=csv` | the fills / P&L log (below) |
-| `GET /health` | **unauthenticated**: `{"ok", "lastTickAgeSeconds"}` only |
+| `GET /health` | **unauthenticated**: `{"ok", "lastTickAgeSeconds"}`, and once the engine runs the pre-audit total cap (`totalFilledUsd`, `totalFillCapUsd`, `totalCapReached`) and `apiSources`: per API route source over the last hour `{ok, timeout, error, lastOkAt, lastCallAt, failingSince, failsSinceOk, down}` (counts only; `/status` adds each source's last error) |
 
 **Exposure (production):** serve the admin API on a **custom domain behind Cloudflare
 Access** (`routes = [{ pattern = "filler.example.com", custom_domain = true }]`, an Access
@@ -240,6 +240,7 @@ that leaves the worker has the RPC URLs (`RPC_URL_SECRET` and `RPC_URL`) redacte
 | orderbook alarm stale | the book's `/health` `lastAlarm` older than 3 × its `alarmIntervalSeconds` (read every `BOOK_HEALTH_SECONDS`, 300, over the `ORDERBOOK` binding — and 60 s after an inconclusive read: unreachable, or the book's alarm has not run yet, as right after a deploy) |
 | orderbook logs | the book's RPC does not serve `eth_getLogs` (`logsUnsupported`: set `RPC_URL_SECRET` on the orderbook), or its log scan is failing |
 | MoC redemption pending | not executed > `ALERT_MOC_PENDING_SECONDS` (900) |
+| route source down | an API route source (Sushi, Nordstern, SwaptoX) has failed every call (fills and `/quote`) for an hour, over ≥ 3 calls (code constants in beta-filler `sourceHealth.ts`, no var: the binding cap); a miss is transient for the order, so nothing else notices |
 | RPC error streak | ≥ `ALERT_RPC_ERROR_STREAK` consecutive failing ticks (and the same for the book intake) |
 | tick exception | anything the engine did not catch |
 
