@@ -14,6 +14,8 @@ export { entryFromJson, fetchOrders, type BookEntry, type IntakeOptions, type In
 export { Budget, fmtUnits, rifBand } from "./policy";
 export type { RebalanceOutcome, RebalanceState } from "./rebalance";
 export { ROUTE_FILLS } from "./routeFiller";
+export { LOW_RBTC_OPS, NOT_REDEMPTION_BACKED, RedeemFiller, type RedeemState, type SolverFloats } from "./redeem";
+export { fillRoute, type FillRoute } from "./fillRoute";
 export { netQuote, parseQuoteRequest, quoteMatches, quoteMarkets, quoteToJson, QuoteBook, Quoter, MAX_QUOTES, type Delivery, type IssuedQuote, type QuoteRequest, type QuoteResult } from "./quote";
 export { sanitize } from "./sanitize";
 export { MemoryStateStore, STATE_KEY, type FillerState, type RecentEvent, type StateStore } from "./state";

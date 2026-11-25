@@ -3,7 +3,7 @@ import type { BookEntry } from "./intake";
 
 /** A fill strategy: takes one book entry, reports what it did. */
 export interface Strategy {
-  readonly name: "inventory" | "route";
+  readonly name: "redeem" | "inventory" | "route";
   consider(entry: BookEntry): Promise<FillOutcome>;
   /** Cheap (no RPC) pre-check: whether `consider` would get past classification. */
   accepts?(entry: BookEntry): boolean;

@@ -17,6 +17,11 @@ The solver never needs funding. All capital decisions on this page concern the *
 
 ## 2. Fill strategies
 
+With `REDEEM_SOLVER` set, USDRIF → USD₮0 sells go to the **redeem** strategy first (task 32,
+`src/redeem.ts`, README "The redeem strategy"): the `UsdrifInventorySolver` pays from its own
+USD₮0 float and redeems the USDRIF at MoC in the same tx; anything it passes on ("not
+redemption-backed: …") continues below. Off by default.
+
 For every order, the dispatcher tries **inventory first, route second** (`src/dispatch.ts`):
 an inventory fill is cheaper (≈ 90–230k gas, no swap) whenever both qualify. Quotes
 (`POST /quote`) price both, and the app signs the better one (`delivery: "auto"`).

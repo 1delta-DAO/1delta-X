@@ -337,6 +337,47 @@ the state store (`STATE_FILE` for the CLI, Durable Object storage for the Worker
 The rebalancer's approvals, redemptions and RIF sales are under the same budget and
 ceiling.
 
+## The redeem strategy (redemption-backed USDRIF sells, task 32 Part 1)
+
+**Off unless `REDEEM_SOLVER` is set** (the deployed `UsdrifInventorySolver`, this EOA its
+operator; `REDEEM_ENABLED=0` keeps it configured but off). Source: `src/redeem.ts`.
+
+A maker who sells USDRIF for USD₮0 is filled by `executeFillAndRedeem`, sent from the
+operator EOA to the solver: the solver pays the maker out of ITS USD₮0 float and, in the same
+transaction, `redeemTP`s every USDRIF it received (the exec fee from its RBTC float). The
+fill is "redemption-backed"; the RIF arrives on the solver ~3–6 blocks later.
+
+- **Order:** redeem → inventory → route (`src/dispatch.ts`). Its pair only (USDRIF → USD₮0),
+  pull orders, or DIRECT ones naming the solver; never a permit-only maker (`fill` cannot
+  carry the permit).
+- **Fallback:** when it cannot take an order the reason starts `not redemption-backed:` (MoC
+  paused / reserve short, solver USD₮0 or RBTC float short, its on-chain outflow budget used
+  up, the subsidy budget spent, below `REDEEM_MIN_FILL_USD`, a price above the best other
+  route) and the order goes to the next strategy. The fill that follows carries the reason
+  (`TxInfo.fallback`, the fills log `note`) and its `route`.
+- **Price:** the fill gate is `paid ≤ min(best other route's gross output, $1 per USDRIF)` at
+  the same block; the quote is at least the best other candidate's net (`redeemQuoteOut`).
+  The gap (gas + exec fee net of the redemption's 0.2 % fee) is the **subsidy**, charged to
+  `REDEMPTION_SUBSIDY_USD` (default **250**, life-long; reserved at send, settled to the
+  receipt; a reverted fill's gas counts). Spent ⇒ every USDRIF sell falls back.
+- **`qACmin`** = RIF at `getPACtp` (MoC's execution price, not `peek()`), − 0.2 % −
+  `REDEEM_SLIPPAGE_BPS`; **`maxSpent`** = the previewed payout.
+- **MoC ops** are the solver's own (`state.redeem.ops`, from each receipt's
+  `RedemptionInitiated`), never the EOA's `rebalance.pendingOp`: neither blocks the other.
+- **RIF:** stays on the solver; `POST /withdraw-solver-rif` (`scripts/admin.sh
+  withdraw-solver-rif`, CLI `withdraw-solver-rif`) moves it to the EOA (B.4 option (a); never a
+  DEX sale). `withdraw` is OWNER-only: with the owner ≠ this EOA the call is returned for the
+  owner to send. The RIF band counts the solver's RIF and USD₮0 (`walletMix` `extRif` /
+  `extUsdt0`); a drain never mints more than the EOA's own RIF.
+- **`/health` → `redemption`:** the solver's floats (as last read by the monitor), open opIds,
+  subsidy spent / reserved / budget, count + USDRIF volume of redemption-backed fills and of the
+  USDRIF sells that were not. Alerts: solver USD₮0 below one max fill, RBTC below 20 exec fees,
+  subsidy spent.
+- **Knobs** (all code defaults, no `wrangler.toml` line needed — it is at the 128-binding cap):
+  `REDEEM_SOLVER` (unset = off), `REDEMPTION_SUBSIDY_USD` 250, `REDEEM_MIN_FILL_USD` 5,
+  `REDEEM_GAS_ESTIMATE` 470000 (fork-measured 414–425k execution), `REDEEM_SLIPPAGE_BPS` 50
+  (shared with the rebalancer).
+
 ## The route strategy (DEX aggregator path)
 
 One operator EOA calls `AggregatorFillSolver.executeFill(order, sig, fillAmount, plan, "",

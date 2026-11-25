@@ -203,6 +203,12 @@ switch (cmd) {
     await rebalanceAction(() => engine.rebalancer.rebalanceRif());
     await rebalanceAction(() => engine.rebalancer.step());
     break;
+  case "withdraw-solver-rif": {
+    // Task 32 B.4 (a): the redeem solver's RIF to this EOA (owner-only: printed for the owner otherwise).
+    const r = await engine.withdrawSolverRifNow();
+    log(`withdraw-solver-rif: ${r.status}${r.amount ? ` ${r.amount} RIF wei` : ""}${r.tx ? ` tx ${r.tx}` : ""}${r.reason ? ` — ${r.reason}` : ""}`);
+    break;
+  }
   case "mint":
     if (!arg) throw new Error("usage: mint <USDRIF amount, e.g. 250>");
     await rebalanceAction(() => engine.rebalancer.mint(parseFixed(arg, 18)));
@@ -214,5 +220,5 @@ switch (cmd) {
     break;
   }
   default:
-    throw new Error(`unknown command ${cmd} (run | status | fill-json <file> | redeem | sell-rif | rebalance-rif | rebalance-spot | mint <amount> | settle)`);
+    throw new Error(`unknown command ${cmd} (run | status | fill-json <file> | redeem | sell-rif | rebalance-rif | rebalance-spot | withdraw-solver-rif | mint <amount> | settle)`);
 }
