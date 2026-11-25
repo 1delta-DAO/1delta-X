@@ -74,9 +74,9 @@ export interface SimBackoffEntry {
 }
 
 /** What a sent tx was for. */
-export type TxKind = "fill" | "approve" | "permit" | "redeem" | "sell-rif" | "mint" | "refill" | "drain" | "spot";
+export type TxKind = "fill" | "approve" | "permit" | "redeem" | "sell-rif" | "mint" | "refill" | "drain" | "spot" | "withdraw";
 /** Who sent it. */
-export type TxStrategy = "inventory" | "route" | "rebalance";
+export type TxStrategy = "inventory" | "route" | "redeem" | "rebalance";
 
 /** Optional bookkeeping carried with a fill tx, for logs and the P&L record. */
 export interface TxInfo {
@@ -90,6 +90,16 @@ export interface TxInfo {
   profitEst?: string;
   profitToken?: string;
   note?: string;
+  /**
+   * How the fill was made, as the redemption report names it (task 32 C, ./fillRoute.ts):
+   * `redemption` (redeem strategy), `spot`, `inventory-eoa`, `dex` — stamped at send.
+   */
+  route?: string;
+  /** A USDRIF → USD₮0 fill another strategy took: why the redeem strategy did not ("not redemption-backed: …"). */
+  fallback?: string;
+  /** Redeem fills: the MoC exec fee the solver pays (wei) and the `qACmin` sent. */
+  execFee?: string;
+  qACmin?: string;
 }
 
 /**
@@ -526,6 +536,15 @@ export interface Resolution {
   replaced?: boolean;
   /** The raw tx was re-broadcast this call (it was unknown to the node). */
   rebroadcast?: { attempt: number; error?: string };
+  /** A mined tx's receipt logs (the redeem strategy reads its MoC opId from them). */
+  logs?: readonly ReceiptLog[];
+}
+
+/** One receipt log, as viem returns it. */
+export interface ReceiptLog {
+  address: Address;
+  topics: readonly Hex[];
+  data: Hex;
 }
 
 type ReceiptPub = Pick<Chain["pub"], "getTransactionReceipt" | "getTransaction"> &
@@ -623,7 +642,7 @@ export async function resolvePending(chain: { pub: ReceiptPub; me?: Address }, g
   return { status: "dropped", pending: cur, gasCostWei: BigInt(cur.gasLimit) * BigInt(cur.gasPrice) };
 }
 
-type Receipt = { status: string; gasUsed: bigint; effectiveGasPrice?: bigint };
+type Receipt = { status: string; gasUsed: bigint; effectiveGasPrice?: bigint; logs?: readonly ReceiptLog[] };
 
 async function readReceipt(pub: ReceiptPub, hash: Hex): Promise<Receipt | undefined> {
   try {
@@ -646,5 +665,5 @@ function applyReceipt(guard: Guard, p: PendingTx, receipt: Receipt, now: number)
     if (key) guard.onRevert(key, now, BigInt(p.expiry), `tx ${p.hash} reverted`);
   }
   guard.setPending(undefined);
-  return { status: ok ? "success" : "reverted", pending: p, gasUsed: receipt.gasUsed, gasCostWei };
+  return { status: ok ? "success" : "reverted", pending: p, gasUsed: receipt.gasUsed, gasCostWei, ...(ok && p.strategy === "redeem" && receipt.logs ? { logs: receipt.logs.map((l) => ({ address: l.address, topics: l.topics, data: l.data })) } : {}) };
 }

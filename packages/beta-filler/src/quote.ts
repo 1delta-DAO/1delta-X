@@ -3,6 +3,7 @@ import { getAddress, isAddress, type Address, type Hex } from "viem";
 
 import { ROOTSTOCK_POOLS, ROOTSTOCK_SYNTHETIC_MARKETS, type Config, type QuotePolicy, type RoutePool } from "./config";
 import type { Filler } from "./filler";
+import type { RedeemFiller } from "./redeem";
 import type { Guard } from "./guard";
 import { isDeltaVerify, type Verdict } from "./policy";
 import type { RouteFiller } from "./routeFiller";
@@ -97,7 +98,7 @@ export interface QuoteRequest {
 
 /** One priced way to fill: before the gas margin and tolerance. */
 export interface PricedCandidate {
-  strategy: "route" | "inventory";
+  strategy: "route" | "inventory" | "redeem";
   /** The delivery this candidate was priced for (set by the quoter; route = the request's, inventory = pull). */
   delivery?: Delivery;
   /** What the fill would deliver before gas (route output, or the inventory price), wei of tokenOut. */
@@ -121,6 +122,27 @@ export interface PricedCandidate {
   hops?: number;
   /** A pool route's hops: tokens in swap order, each hop's fee tier and venue (`oku` / `sushi-v3`). */
   path?: { tokens: Address[]; fees: number[]; venues: string[] };
+  /**
+   * The redeem candidate only (./redeem.ts): how much the subsidy budget may add on top of
+   * `grossOut − costOut`, tokenOut units — what lets it match the best other route.
+   */
+  subsidyRoomOut?: bigint;
+}
+
+/**
+ * The REDEEM candidate's quote (task 32 B.3): no worse for the maker than the best other
+ * route at the same block. Its own net (`own`: the redemption's value less gas, exec fee and
+ * the gas margin) is raised to the best other candidate's net (`floorOut`) when the subsidy
+ * budget covers the gap — `value − cost + room` is the most the budget allows — and capped
+ * by the solver's capacity. 0 = it cannot match (the others then quote alone).
+ */
+export function redeemQuoteOut(c: PricedCandidate, floorOut: bigint, p: { gasMarginBps: bigint; toleranceBps: bigint }): bigint {
+  const own = netQuote({ grossOut: c.grossOut, costOut: c.costOut, gasMarginBps: p.gasMarginBps, toleranceBps: p.toleranceBps }).amountOut;
+  const room = c.grossOut + (c.subsidyRoomOut ?? 0n) - c.costOut;
+  let out = own > floorOut ? own : floorOut;
+  if (out > room) out = room;
+  if (c.capOut !== undefined && out > c.capOut) out = c.capOut;
+  return out >= floorOut && out > 0n ? out : 0n;
 }
 
 export interface QuoteResult {
@@ -149,7 +171,7 @@ export interface QuoteResult {
   issuedAt: number;
   /** Unix seconds. */
   validUntil: number;
-  strategy: "route" | "inventory";
+  strategy: "route" | "inventory" | "redeem";
   /** Priced for a native order (echo of the request); `nativeShape` says which order shape to sign. */
   nativeOut?: boolean;
   /** The RBTC-out shape priced: `balance` (NativeBalance view, sign DIRECT) or `unwrap` (NativeUnwrapModule item, sign PULL). */
@@ -404,7 +426,7 @@ export class Quoter {
     private readonly chain: { pub: { getGasPrice(): Promise<bigint> } },
     private readonly guard: Pick<Guard, "checkGasPrice">,
     readonly book: QuoteBook,
-    private readonly strategies: { route?: RouteFiller; inventory?: Filler },
+    private readonly strategies: { route?: RouteFiller; inventory?: Filler; redeem?: RedeemFiller },
     private readonly now: () => number = Date.now,
     private readonly log: (m: string) => void = () => {},
   ) {}
@@ -443,10 +465,10 @@ export class Quoter {
     if (err) return { priced: [], gasPrice, reasons: [err] };
     const priced: PricedCandidate[] = [];
     const reasons: string[] = [];
-    const { route, inventory } = this.strategies;
+    const { route, inventory, redeem } = this.strategies;
     // Both strategies price in PARALLEL (they were awaited one after the other).
     const t1 = Date.now();
-    const [rr, ri, rp, noApi] = await Promise.all([
+    const [rr, ri, rp, noApi, rd] = await Promise.all([
       // RBTC out on PULL is the unwrap item, which only spot fills: no route then.
       route && !(req.nativeOut && req.delivery === "pull")
         ? route
@@ -502,8 +524,14 @@ export class Quoter {
             .then((go) => (go ? NATIVE_NO_API_ROUTES : undefined))
             .catch(() => undefined)
         : undefined,
+      // The REDEEM strategy (task 32): a USDRIF → USD₮0 ticket the solver fills as a PULL
+      // order with a same-tx MoC redemption. Not for a permit-funded maker (the solver's
+      // `fill` cannot run the permit) nor a DIRECT-only request (it would name another solver).
+      redeem && req.delivery !== "direct" && req.funding !== "permit" && !req.nativeOut && eq(req.tokenIn, this.cfg.tokens.usdrif) && eq(req.tokenOut, this.cfg.tokens.usdt0)
+        ? redeem.quote(req.amountIn, gasPrice).catch((e: unknown) => ({ ok: false as const, reason: `redeem: ${(e as Error).message?.split("\n")[0] ?? e}` }))
+        : undefined,
     ]);
-    for (const r of [rr, ri, rp]) {
+    for (const r of [rr, ri, rp, rd]) {
       if (!r) continue;
       if (r.ok) priced.push(r.candidate);
       else reasons.push(r.reason);
@@ -522,12 +550,23 @@ export class Quoter {
     const { priced, gasPrice, reasons, nativeNote } = await this.price(req);
     let best: { c: PricedCandidate; n: ReturnType<typeof netQuote> } | undefined;
     for (const c of priced) {
+      if (c.strategy === "redeem") continue; // matched against the best of the others, below
       const n = netQuote({ grossOut: c.grossOut, costOut: c.costOut, gasMarginBps: p.gasMarginBps, toleranceBps: p.toleranceBps, capOut: c.capOut });
       if (n.amountOut === 0n) {
         reasons.push(`${c.strategy}: gas ${n.chargeOut} exceeds the output ${c.grossOut}`);
         continue;
       }
       if (!best || n.amountOut > best.n.amountOut) best = { c, n };
+    }
+    // REDEEM: at least what the best other route quotes, the gap paid from the subsidy
+    // budget (redeemQuoteOut); it wins a tie — the maker gets the same and the fill is
+    // redemption-backed. When it cannot match, the others quote alone (no redemption).
+    const rc = priced.find((c) => c.strategy === "redeem");
+    if (rc) {
+      const out = redeemQuoteOut(rc, best?.n.amountOut ?? 0n, p);
+      const charge = (rc.costOut * (10_000n + p.gasMarginBps) + 9_999n) / 10_000n;
+      if (out > 0n) best = { c: rc, n: { amountOut: out, chargeOut: charge, toleranceOut: 0n } };
+      else reasons.push("redeem: cannot match the best other route within the subsidy budget / solver capacity");
     }
     if (!best) return { ok: false, reason: reasons.length ? reasons.join("; ") : "no route" };
     const issuedAt = this.now();

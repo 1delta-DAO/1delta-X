@@ -6,6 +6,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { alertBody } from "../src/alerts";
 import { isAdmin, safeEqual } from "../src/auth";
 import { setDeps } from "../src/do";
+import { FILLS_SCHEMA, migrateFills, type Sql } from "../src/fills";
 import worker from "../src/index";
 import { ADMIN, doCall, freshFiller, GAS_PRICE, resetWorld, seedBook, testDeps, testEnv, tick, world } from "./helpers";
 
@@ -240,9 +241,26 @@ describe("admin API", () => {
     const res = await stub.fetch("https://filler/fills?format=csv");
     expect(res.headers.get("content-type")).toMatch(/text\/csv/);
     const [header, row] = (await res.text()).trim().split("\n");
-    expect(header).toBe("id,at,order_hash,strategy,kind,status,tx,pay_token,paid,recv_token,received,gas_used,gas_cost_wei,profit_est,profit_token,note");
+    expect(header).toBe("id,at,order_hash,strategy,kind,status,tx,pay_token,paid,recv_token,received,gas_used,gas_cost_wei,profit_est,profit_token,note,route");
     expect(row).toContain(world.sent[0]!.hash);
     expect(row).toContain(",filled,");
+    // The route column (task 32 C): a route-strategy fill is `dex` in the report's vocabulary.
+    expect(row!.endsWith(",dex")).toBe(true);
+  });
+
+  it("migrateFills adds the route column to a fills table created before it (idempotent)", async () => {
+    const stub = freshFiller();
+    await runInDurableObject(stub, async (_instance, state) => {
+      const sql = state.storage.sql as unknown as Sql;
+      sql.exec("DROP TABLE IF EXISTS fills");
+      sql.exec(FILLS_SCHEMA.replace(",\n  route TEXT", ""));
+      const before = sql.exec<{ name: string }>("PRAGMA table_info(fills)").toArray().map((c) => c.name);
+      expect(before).not.toContain("route");
+      migrateFills(sql);
+      migrateFills(sql);
+      const after = sql.exec<{ name: string }>("PRAGMA table_info(fills)").toArray().map((c) => c.name);
+      expect(after[after.length - 1]).toBe("route");
+    });
   });
 });
 

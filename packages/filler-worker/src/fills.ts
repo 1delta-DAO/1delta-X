@@ -26,7 +26,8 @@ export const FILLS_SCHEMA = `CREATE TABLE IF NOT EXISTS fills (
   gas_cost_wei TEXT,
   profit_est TEXT,
   profit_token TEXT,
-  note TEXT
+  note TEXT,
+  route TEXT
 )`;
 
 export interface FillRow {
@@ -46,12 +47,22 @@ export interface FillRow {
   profit_est: string | null;
   profit_token: string | null;
   note: string | null;
+  /**
+   * How the fill was made (task 32 C, beta-filler fillRoute.ts): `redemption` / `spot` /
+   * `inventory-eoa` / `dex` — the vocabulary of the chain-only redemption report
+   * (beta-filler e2e/redemption-report.ts), so the two can be compared row by row. NULL on
+   * rows written before 2026-11-25 and on non-fill txs.
+   */
+  route: string | null;
 }
 
-export const FILL_COLUMNS = ["id", "at", "order_hash", "strategy", "kind", "status", "tx", "pay_token", "paid", "recv_token", "received", "gas_used", "gas_cost_wei", "profit_est", "profit_token", "note"] as const;
+export const FILL_COLUMNS = ["id", "at", "order_hash", "strategy", "kind", "status", "tx", "pay_token", "paid", "recv_token", "received", "gas_used", "gas_cost_wei", "profit_est", "profit_token", "note", "route"] as const;
 
 export function migrateFills(sql: Sql): void {
   sql.exec(FILLS_SCHEMA);
+  // 2026-11-25 (task 32): the `route` column on a table created before it.
+  const cols = sql.exec<{ name: string }>(`PRAGMA table_info(fills)`).toArray();
+  if (!cols.some((c) => c.name === "route")) sql.exec(`ALTER TABLE fills ADD COLUMN route TEXT`);
   sql.exec(`CREATE INDEX IF NOT EXISTS fills_at ON fills(at)`);
 }
 
@@ -62,8 +73,8 @@ export function recordResolution(sql: Sql, r: Resolution, at: number, maxRows: n
   const i = p.info ?? {};
   const ok = r.status === "success";
   sql.exec(
-    `INSERT INTO fills (at, order_hash, strategy, kind, status, tx, pay_token, paid, recv_token, received, gas_used, gas_cost_wei, profit_est, profit_token, note)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO fills (at, order_hash, strategy, kind, status, tx, pay_token, paid, recv_token, received, gas_used, gas_cost_wei, profit_est, profit_token, note, route)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     at,
     p.orderHash ?? null,
     p.strategy,
@@ -78,7 +89,9 @@ export function recordResolution(sql: Sql, r: Resolution, at: number, maxRows: n
     r.gasCostWei?.toString() ?? null,
     ok ? (i.profitEst ?? null) : null,
     ok ? (i.profitToken ?? null) : null,
-    i.note ?? (i.tag ? i.tag.slice(0, 300) : null),
+    // A USDRIF → USD₮0 fill another strategy took says why it is not redemption-backed.
+    i.note ?? (i.tag || i.fallback ? [i.fallback, i.tag].filter(Boolean).join(" | ").slice(0, 400) : null),
+    p.kind === "fill" ? (i.route ?? null) : null,
   );
   sql.exec(`DELETE FROM fills WHERE id <= (SELECT MAX(id) FROM fills) - ?`, maxRows);
 }

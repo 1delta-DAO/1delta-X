@@ -74,7 +74,7 @@ export interface FillOutcome {
   paid?: bigint;
   received?: bigint;
   /** Which strategy produced this outcome. */
-  strategy?: "inventory" | "route";
+  strategy?: "inventory" | "route" | "redeem";
   /**
    * Stop dispatch here — do not let another strategy try this order now: a tx was
    * sent for it (reverted or pending), or it is under the shared on-chain backoff.

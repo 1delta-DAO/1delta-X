@@ -504,6 +504,14 @@ export interface Config {
   strategies: { inventory: boolean; route: boolean };
   /** Set when the route strategy is configured (AGGREGATOR_SOLVER). */
   route?: RouteConfig;
+  /**
+   * The REDEEM strategy (task 32 Part 1, ./redeem.ts): USDRIF → USD₮0 maker orders filled
+   * by `UsdrifInventorySolver.executeFillAndRedeem` — the payout from the solver's USD₮0
+   * float and MoC's `redeemTP` of the received USDRIF in ONE tx. Set when `REDEEM_SOLVER`
+   * names the deployed solver; unset (the default) = the strategy is off and nothing else
+   * changes.
+   */
+  redeem?: RedeemConfig;
   /** When true (the default) nothing is broadcast: every decision is simulated and logged. */
   dryRun: boolean;
   /** Re-scan cadence for the book and the rebalancer, ms. */
@@ -525,6 +533,47 @@ export interface Config {
    * else funds them.
    */
   permitFills: boolean;
+}
+
+/**
+ * The REDEEM strategy's knobs (./redeem.ts). Every one has a code default, so the Worker
+ * needs no new `[vars]` line (wrangler.toml sits at Cloudflare's 128-binding cap): the
+ * switch is `REDEEM_SOLVER` alone (a dashboard variable or secret; the worker passes every
+ * string binding to {@link loadConfig}).
+ */
+export interface RedeemConfig {
+  /** The deployed `UsdrifInventorySolver` (`REDEEM_SOLVER`); this EOA must be its operator. */
+  solver: Address;
+  /**
+   * The TOTAL subsidy budget, USD₮0 units (`REDEMPTION_SUBSIDY_USD`, default 250): what the
+   * strategy may spend, over its whole life, on fills it makes at a loss to keep them
+   * redemption-backed — the per-fill exec fee + gas net of the 0.2 % MoC fee's margin.
+   * Spent ⇒ the strategy steps aside (every later order falls back, "not redemption-backed").
+   */
+  subsidyUsd6: bigint;
+  /** The smallest USD₮0 payout worth fusing (`REDEEM_MIN_FILL_USD`, default 5: a $20 raffle ticket counts). */
+  minFillUsd6: bigint;
+  /**
+   * The fill's gas before any receipt of the shape is learned (`REDEEM_GAS_ESTIMATE`,
+   * default 470k): the live-fork suite measured 414–425k EXECUTION gas
+   * (UsdrifInventorySolverLive.fork.t.sol), + 21k intrinsic + ~9k calldata, rounded up.
+   */
+  gasEstimate: bigint;
+  /** Slippage on `qACmin` beyond the 0.2 % MoC fee: `REDEEM_SLIPPAGE_BPS`, shared with the rebalancer. */
+  slippageBps: bigint;
+}
+
+/** `REDEEM_SOLVER` set ⇒ the redeem strategy; `REDEEM_ENABLED=0` keeps it configured but off. */
+function loadRedeem(env: Env): RedeemConfig | undefined {
+  const raw = env.REDEEM_SOLVER?.trim();
+  if (!raw || !flag(env, "REDEEM_ENABLED", true)) return undefined;
+  return {
+    solver: addr(env, "REDEEM_SOLVER"),
+    subsidyUsd6: fixed(env, "REDEMPTION_SUBSIDY_USD", "250", USDT0_DECIMALS),
+    minFillUsd6: fixed(env, "REDEEM_MIN_FILL_USD", "5", USDT0_DECIMALS),
+    gasEstimate: posInt(env, "REDEEM_GAS_ESTIMATE", 470_000),
+    slippageBps: bps(env, "REDEEM_SLIPPAGE_BPS", 50),
+  };
 }
 
 /**
@@ -1077,6 +1126,7 @@ export function loadConfig(env: Env): Config {
     policy,
     strategies,
     route,
+    ...(loadRedeem(env) ? { redeem: loadRedeem(env)! } : {}),
     // Fail safe: only an explicit DRY_RUN=0 broadcasts.
     dryRun: !(env.DRY_RUN === "0" || env.DRY_RUN?.toLowerCase() === "false"),
     pollMs: posNum(env, "POLL_MS", 15_000),

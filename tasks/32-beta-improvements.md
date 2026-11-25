@@ -40,21 +40,25 @@ the exec fee paid from its RBTC float. It has fork tests and an audit suite, but
 
 ### A. Solver contract (deploy, no new logic planned)
 
-1. [ ] **Check ABI compatibility with the LIVE Settlement** `0xe6EDbb5c…ddf5` (b23ec90).
+1. [x] **Check ABI compatibility with the LIVE Settlement** `0xe6EDbb5c…ddf5` (b23ec90).
    `packages/core/src/settlement/{Base,Batch,Structs}.sol` changed on main after b23ec90.
    Confirm that `fill` / `fillWithCallback` / `CallbackMode.PreDeliveryTyped` and the packed
    `Order` layout the solver compiles against match the deployed bytecode. Fail → build the
    solver from b23ec90 + the solver commits.
-2. [ ] Fork e2e against the **live** addresses, pinned to a recent block
+   _Done: compatible. `git diff b23ec90 HEAD -- packages/core/src` = `Batch.sol` (matchSettle) + comments only; the solver has no commit since b23ec90; the live-fork suite fills through `fill` and `fillWithCallback(PreDeliveryTyped)` on the deployed bytecode._
+2. [x] Fork e2e against the **live** addresses, pinned to a recent block
    (`FOUNDRY_PROFILE=solvers`, from root). Cover a `pull` USDRIF→USDT0 order as the app
    signs it today (market + limit) through `executeFillAndRedeem`. Assert: maker paid ≥ floor,
    `RedemptionInitiated` emitted in the same tx, the solver's USDRIF balance is 0 afterwards,
    and the queued op executes and delivers RIF to the solver.
-3. [ ] Re-run `UsdrifInventorySolverAudit.t.sol` and fix anything that drifted
+   _Done: `packages/solvers/test/UsdrifInventorySolverLive.fork.t.sol`, block 9,443,000, 7 tests (market, mid-decay, partial limit, direct, $1k cap, maxSpent bound, owner-only RIF withdraw)._
+3. [x] Re-run `UsdrifInventorySolverAudit.t.sol` and fix anything that drifted
    (MoC exec fee = `(execCost + 255,000) × basefee`; whole `msg.value` consumed; no refund
    when an op fails; execution floor 3 blocks; see memory `moc-usdrif-onchain-facts`).
+   _Done: 65/65 (`UsdrifInventorySolver.t.sol` + `…Audit.t.sol`), nothing drifted; the exec-fee formula and the consumed `msg.value` are asserted on the live fork._
 4. [ ] Deploy and verify on Rootstock (Blockscout, or the Sourcify workaround from the
    2026-10-09 deploy). Owner = the deployer; operator = `0xcafe…083a`.
+   _Script ready (`DeployUsdrifInventorySolver.s.sol`, dry-run simulated against mainnet 2026-11-25: 5.01M gas ≈ 0.000131 RBTC); NOT deployed._
 5. [ ] Configure; every limit fails closed until it is set:
    - `setFillRoute(USDT0, USDRIF, minRateWad)`, the floor on USDRIF received per USDT0 paid;
    - `setOutflowLimit(USDT0, …)` and `setMaxOutflowPerFill(USDT0, …)`, at most the $1k beta
@@ -62,21 +66,26 @@ the exec fee paid from its RBTC float. It has fork tests and an audit suite, but
    - `setupTokenApproval(USDT0)` (Settlement pull) and USDRIF → MoC core;
    - `setAggregator(SwapRouter02)` + `setSellRoute(RIF, USDT0, …)`, only if the solver's
      RIF is sold from the contract (see B.4).
+   _Script ready: `UsdrifSolverSetup.configure` in `packages/solvers/script/DeployUsdrifInventorySolver.s.sol` (`setupTokenApproval(USDT0)` is done by the constructor; no MoC approval is needed — each redemption `forceApprove`s its `qTP`; no sell route: option (a))._
 6. [ ] Fund it: a USDT0 float moved from the EOA, and an RBTC float for exec fees
    (≈ 0.0000089 RBTC per op at today's basefee, so a few hundred ops' worth is dust).
+   _Script ready: `FUND_USDT0` / `FUND_RBTC_WEI` on the deploy script (default 0)._
 7. [ ] Add the address and config to `docs/deployment-rootstock-beta.md`.
+   _Runbook section added ("UsdrifInventorySolver — NOT YET DEPLOYED (script ready)"); the address follows the deploy._
 
 ### B. Filler (`packages/beta-filler`, `packages/filler-worker`)
 
-1. [ ] New executor/strategy `redeem`, which sends `executeFillAndRedeem` from the operator
+1. [x] New executor/strategy `redeem`, which sends `executeFillAndRedeem` from the operator
    EOA to the solver. `qACmin` = `rifForUsdrif` at the **`getPACtp`** price (not `peek()`;
    the two are 4.7% apart), minus the MoC fee and `REDEEM_SLIPPAGE_BPS`. `maxSpent` = the
    quoted payout.
-2. [ ] **Routing priority for maker-sells-USDRIF-for-USDT0 orders**: `redeem` first, then
+   _Done: `packages/beta-filler/src/redeem.ts`; `REDEEM_SOLVER` unset = off (live unchanged). Tests: `test/redeem.test.ts`._
+2. [x] **Routing priority for maker-sells-USDRIF-for-USDT0 orders**: `redeem` first, then
    the EOA inventory, SPOT and DEX routes only when `redeem` is unavailable (MoC paused or
    `mocRedeemBlocker` set, solver float short, outflow budget hit). Every fallback is logged
    with its reason, because the fill is not redemption-backed.
-3. [ ] **Pricing = subsidised redemption.** Quote and fill at no worse for the maker than
+   _Done: dispatch order redeem → inventory → route; every pass is `not redemption-backed: <why>`, logged, and stamped on the fill that follows (`TxInfo.fallback`, fills `note`)._
+3. [x] **Pricing = subsidised redemption.** Quote and fill at no worse for the maker than
    the best other route at the same block, and absorb the gap: the full per-fill exec fee +
    gas, with no pro-rata batching share (`rebalanceShare` no longer applies here).
    - Add `REDEMPTION_SUBSIDY_USD`, a total subsidy budget (start at $250; estimated cost
@@ -84,7 +93,8 @@ the exec fee paid from its RBTC float. It has fork tests and an audit suite, but
      reports it on `/health`.
    - Add `REDEEM_MIN_FILL_USD`, the smallest fill that is worth fusing (start at $5, so a
      $20 raffle ticket still counts).
-4. [ ] **RIF from redemptions lands in the solver contract, not the EOA.** Decide and
+   _Done: fill gate `paid ≤ min(best other route's gross at the block, par)`; quote ≥ the best other candidate's net (`redeemQuoteOut`); subsidy reserved at send, settled to the receipt (reverted gas counts). `REDEMPTION_SUBSIDY_USD` 250, `REDEEM_MIN_FILL_USD` 5 — code defaults, no wrangler var._
+4. [x] **RIF from redemptions lands in the solver contract, not the EOA.** Decide and
    implement one of:
    - (a) the operator periodically `withdraw`s RIF to the EOA, where the RIF band and the
      RIF rail use it as inventory (no DEX sale; recommended);
@@ -93,29 +103,38 @@ the exec fee paid from its RBTC float. It has fork tests and an audit suite, but
 
    Whichever is chosen, the RIF band's wallet value (`rifBand`) must count the solver's RIF
    and USDT0, or it will rebalance against the wrong totals.
-5. [ ] Track pending MoC ops per contract: the solver's ops (from the `RedemptionInitiated`
+   _Done: option (a). `POST /withdraw-solver-rif` / CLI `withdraw-solver-rif`. ⚠ The contract's `withdraw` is OWNER-only, so with owner = the deployer the filler returns the exact `cast send` for the owner instead of sending it. `walletMix` counts the solver's RIF + USD₮0 (`extRif` / `extUsdt0`); a band drain never mints more than the EOA's own RIF._
+5. [x] Track pending MoC ops per contract: the solver's ops (from the `RedemptionInitiated`
    opId) are tracked separately from the EOA's `state.pendingOp`, so one does not block the
    other.
-6. [ ] `/health` adds the solver's USDT0 / RBTC floats, pending opIds, subsidy spent, and the
+   _Done: `state.redeem.ops` from each receipt's `RedemptionInitiated`, dropped once `firstOperId()` passes; never touches `rebalance.pendingOp`._
+6. [x] `/health` adds the solver's USDT0 / RBTC floats, pending opIds, subsidy spent, and the
    count + USDRIF volume of redemption-backed fills.
-7. [ ] Low-float alerts: USDT0 below one max fill, RBTC below 20 ops.
-8. [ ] The total-fill cap (`TOTAL_FILL_CAP_USD`, $25k) counts every route. Watch that
+   _Done: `/health` → `redemption` (floats as last read by the monitor, no RPC on the public path), also in `/status`._
+7. [x] Low-float alerts: USDT0 below one max fill, RBTC below 20 ops.
+   _Done: monitor alerts `low:solver-USDT0` (< `maxOutflowPerFill`), `low:solver-RBTC` (< 20 × `getExecFee(4)`), `redeem:subsidy` (budget spent)._
+8. [x] The total-fill cap (`TOTAL_FILL_CAP_USD`, $25k) counts every route. Watch that
    non-redemption volume does not exhaust it before $10k of redemption-backed volume; if
    needed, raise the cap in the thread first.
+   _Done in code: every route's fill counts toward the cap (redeem fills are `kind: "fill"`), and `/health` → `redemption.notRedemptionBacked` shows the non-redemption USDRIF sell volume to watch. Raising the cap stays a thread decision._
 
 ### C. Reporting (redemption-backed tx list, #1 / #43)
 
-1. [ ] Export script built from chain data only (Settlement fill events + the solver's
+1. [x] Export script built from chain data only (Settlement fill events + the solver's
    `RedemptionInitiated` + MoC `OperationExecuted` / `TPRedeemed`), not from our database.
    One row per fill: fill tx, maker, USDRIF in, USDT0 out, route
    (`redemption` / `mint` / `spot` / `dex` / `inventory-eoa`), MoC opId, execution tx, RIF
    received.
-2. [ ] Exclusion list of our own addresses (deployer `0x00001d47…`, operator `0xcafe…083a`,
+   _Done: `packages/beta-filler/e2e/redemption-report.ts` (logic `src/redemptionReport.ts`, tests `test/redemptionReport.test.ts`); route rule shared with the filler's fills log (`src/fillRoute.ts`, new `route` column). Logs via Blockscout getLogs (public node has no eth_getLogs) or `LOGS=rpc`. `mint` = a fill whose tx enqueues our own `mintTP` (none today); the mint SIDE (makers buying USDRIF) is a separate `side` + total._
+2. [x] Exclusion list of our own addresses (deployer `0x00001d47…`, operator `0xcafe…083a`,
    team and test wallets). Those fills are listed but never counted.
-3. [ ] Totals at the top: redemption-backed USDRIF volume, fill count, independent maker
+   _Done: deployer `0x00001d4754680958E7f8fe42D60842Ebde4Cb30D`, operator, every solver, plus `EXCLUDE=` for team / test wallets (the list itself is still to be supplied)._
+3. [x] Totals at the top: redemption-backed USDRIF volume, fill count, independent maker
    count, plus the mint side reported separately.
-4. [ ] Note in the report that the caps were published on 2026-10-22 and how fills before
+   _Done: redemption-backed USDRIF volume, fills, independent makers, RIF received; all counted sells by route; the mint side apart._
+4. [x] Note in the report that the caps were published on 2026-10-22 and how fills before
    that date are treated.
+   _Done 2026-11-25: the report's header line says it; fills before `COUNT_FROM` (default 2026-10-22) are listed, never counted._
 
 ### D. Rollout
 

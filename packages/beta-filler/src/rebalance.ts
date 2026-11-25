@@ -22,7 +22,7 @@ import {
 } from "./chain";
 import { MOC_FEE_BPS, spotBand, type Config } from "./config";
 import { estimateAndBroadcast, type Guard, type TxKind } from "./guard";
-import { fmtUnits, rifBand } from "./policy";
+import { fmtUnits, rifBand, rifValue18 } from "./policy";
 import { sanitize } from "./sanitize";
 
 /** The rebalancer's durable state: the MoC redemption we are waiting on. */
@@ -138,7 +138,8 @@ export class Rebalancer {
     const m = await walletMix(chain, cfg);
     const band = rifBand(m, p);
     const dust18 = p.minFillUsdt0 * 10n ** 12n;
-    const where = `RIF ${fmtUnits(m.rif, 18)} = ${band.shareBps} bps of $${fmtUnits(band.total18, 18)}`;
+    const onSolver = m.extRif ? ` (+${fmtUnits(m.extRif, 18)} on the redeem solver)` : "";
+    const where = `RIF ${fmtUnits(m.rif, 18)}${onSolver} = ${band.shareBps} bps of $${fmtUnits(band.total18, 18)}`;
     // USDRIF held as a SPOT reserve (up to its band's top) is not the rail's to move.
     const usdrifKeep = maxOf(p.usdrifReserve, this.spotKeep18(cfg.tokens.usdrif));
     const usdrifFree = m.usdrif > usdrifKeep ? m.usdrif - usdrifKeep : 0n;
@@ -166,7 +167,14 @@ export class Rebalancer {
     // 4. Above the band (or forced above target): mint the excess RIF into USDRIF.
     if (-band.gap18 >= dust18 && (force || band.shareBps > p.rifShareHighBps)) {
       // Mint USDRIF worth the excess net of the fee and slippage, so ≤ the excess RIF is pulled.
-      const qTP = (-band.gap18 * (10_000n - MOC_FEE_BPS - p.redeemSlippageBps)) / 10_000n;
+      // Never more than the EOA's OWN RIF: the band also counts the redeem solver's RIF
+      // (`extRif`), which only the solver's owner can withdraw (redeem.ts `withdrawRifCall`).
+      const own18 = (rifValue18(m.rif, m.pACtp) * (10_000n - MOC_FEE_BPS - p.redeemSlippageBps)) / 10_000n;
+      const qTP = minOf((-band.gap18 * (10_000n - MOC_FEE_BPS - p.redeemSlippageBps)) / 10_000n, own18);
+      if (qTP < dust18) {
+        const reason = `drain held: the excess RIF sits on the redeem solver (${fmtUnits(m.extRif ?? 0n, 18)} RIF), not the EOA — withdraw it first (${where})`;
+        return force ? { action: "drain", status: "held", reason } : undefined;
+      }
       return this.mint(qTP, p.redeemSlippageBps, `drain (${where})`);
     }
     return force ? { action: "refill", status: "held", reason: `nothing to move (${where})` } : undefined;

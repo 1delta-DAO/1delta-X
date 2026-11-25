@@ -130,6 +130,79 @@ filler can only be filled by v2 until they expire: market orders within 5 minute
 orders up to 7 days. Retained spread on v3 is paid out with
 `sweepAll(tokens, to, 1)`; `e2e/sweep-solver.sh` does this.
 
+## UsdrifInventorySolver (task 32 Part 1) — NOT YET DEPLOYED (script ready)
+
+Redemption-backed USDRIF sells: `executeFillAndRedeem` pays the maker from the solver's
+USD₮0 float and `redeemTP`s the received USDRIF at MoC in the same transaction
+(`packages/solvers/src/inventory/UsdrifInventorySolver.sol`, unchanged since b23ec90).
+
+**Compatibility with the live core (checked 2026-11-25).** `git diff b23ec90 HEAD --
+packages/core/src` touches only `Batch.sol` (`matchSettle`: the task-31 pull rule and
+delivery ledger) and comments in `Base.sol` / `Structs.sol`. `fill`, `fillWithCallback`,
+`CallbackMode`, the packed `Order` and the `PackedArrays*` / `DutchAuction` libraries the
+solver compiles against are byte-for-byte the b23ec90 sources, and the solver itself has
+no commit since. Proven against the LIVE addresses by
+`packages/solvers/test/UsdrifInventorySolverLive.fork.t.sol` (block 9,443,000; orders
+hashed by the live lens and signed for the live domain): the app's pull market and limit
+shapes through `fill`, a direct order through `fillWithCallback(…, PreDeliveryTyped)` and
+the live executor, `RedemptionInitiated` in the fill tx, solver USDRIF 0 afterwards, the
+queue (driven by the permissionless guard) delivering RIF above `qACmin`. No rebuild from
+b23ec90 is needed.
+
+**Deploy + configure** (one `forge script`, plain CREATE from the deployer = `owner`;
+dry run first — without `--broadcast` forge simulates every call against the live chain
+and the script reads every knob back):
+
+```sh
+FOUNDRY_PROFILE=solvers-deploy forge script packages/solvers/script/DeployUsdrifInventorySolver.s.sol \
+  --rpc-url https://public-node.rsk.co --account deployer \
+  --sender 0x00001d4754680958E7f8fe42D60842Ebde4Cb30D --legacy          # add --broadcast to send
+forge verify-contract --verifier sourcify --chain 30 <address> \
+  packages/solvers/src/inventory/UsdrifInventorySolver.sol:UsdrifInventorySolver   # the 2026-10-09 workaround
+```
+
+The dry run (2026-11-25) estimated 5,011,147 gas ≈ 0.000131 RBTC at 26.07 Mwei; the deployer
+held ~0.0000238 RBTC after the 2026-10-15 deploy — top it up first.
+
+The calls it sends, in order (every limit fails closed until set):
+
+| call | value | why |
+| --- | --- | --- |
+| constructor | `(Permit3, Settlement, SwapRouter02 0x0B14…947A, MoC core 0xA270…A36A, MoC queue 0x47f5…3Bf1, USDRIF, USD₮0)` | also runs `setupTokenApproval(USD₮0)` (USD₮0 → Permit3 max, `Permit3.approveToken(Settlement, USD₮0)`) and whitelists SwapRouter02 — inert: no sell route is set |
+| `setOperator(0xcafe35944e3195d59b4a354Ea23D60a0445c083a, true)` | operator EOA | the filler's key sends `executeFillAndRedeem` |
+| `setFillRoute(USD₮0, USDRIF, 1e30)` | ≥ 1 USDRIF per USD₮0 paid | never pays above par (`FILL_MIN_RATE_WAD`, bounded to [0.9e30, 1.1e30]) |
+| `setMaxOutflowPerFill(USD₮0, 1000e6)` | $1,000 per fill | the beta per-order cap (`MAX_FILL_USDT0`, refused above 1000e6) |
+| `setOutflowLimit(USD₮0, 2000e6)` | $2,000 per hour | = the EOA's `HOURLY_USDT0` (`OUTFLOW_LIMIT_USDT0`) |
+
+Not sent, on purpose: no USDRIF → MoC approval (each redemption `forceApprove`s exactly
+its `qTP` to the MoC core), no `setSellRoute` / extra `setAggregator` (the RIF is withdrawn
+to the EOA, task 32 B.4 option (a), not sold; `RIF_SELL_MIN_RATE_WAD` / `RIF_SELL_MAX_IN`
+open that route if ever wanted). The operator EOA needs no approval to the solver.
+
+**Fund** (separate step, or `FUND_USDT0` / `FUND_RBTC_WEI` on the same run): a USD₮0 float
+moved from the EOA (≥ one max fill, 1,000 USD₮0, else the low-float alert fires), and an
+RBTC float for exec fees — `(121,491 + 255,000) × basefee` ≈ 8.9e12 wei per op at 23.7 Mwei,
+so 0.0005 RBTC ≈ 56 ops (the alert fires below 20 ops). The whole `msg.value` is consumed
+and a failed op's fee is not refunded.
+
+**Switch the filler on** (after a first live test, task 32 D): set `REDEEM_SOLVER=<address>`
+for `filler-1delta-rsk`. `wrangler.toml` is at the 128-binding cap: set it as a dashboard
+variable / secret (the worker hands every string binding to the config), or replace a line
+that equals its code default (e.g. `REDEEM_MIN_USDRIF = "1000"`). Every other knob has a code
+default: `REDEMPTION_SUBSIDY_USD` 250, `REDEEM_MIN_FILL_USD` 5, `REDEEM_GAS_ESTIMATE`
+470000, `REDEEM_SLIPPAGE_BPS` 50. `/health` → `redemption` then shows the floats, open
+opIds, the subsidy and the redemption-backed count / volume.
+
+**The RIF** accumulates on the solver. `withdraw` is OWNER-only, so with the deployer as
+owner the operator's `POST /withdraw-solver-rif` returns the exact call instead of sending
+it; send it from the deployer:
+`cast send <solver> 'withdraw(address,uint256,address)' 0x2AcC95758f8b5F583470ba265EB685a8F45fC9D5 <amount> 0xcafe35944e3195d59b4a354Ea23D60a0445c083a --account deployer --legacy`.
+(Handing ownership to the operator — `transferOwnership(0xcafe…)` then `acceptOwnership()`
+from it — would let the filler do this itself, at the cost of the owner/operator split.)
+
+**Report:** `cd packages/beta-filler && REDEEM_SOLVERS=<address> EXCLUDE=<team,test wallets>
+npx tsx e2e/redemption-report.ts` (chain data only; `FORMAT=md` for the thread).
+
 ## Read back on mainnet (2026-10-09)
 
 Settlement `PERMIT3()` = Permit3; lens `SETTLEMENT()` and `CHECKS()` as above; solver

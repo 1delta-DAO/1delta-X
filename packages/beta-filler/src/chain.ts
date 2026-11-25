@@ -1,4 +1,4 @@
-import { packOrder, SETTLEMENT_LENS_ABI, type Order } from "@1delta-x/sdk";
+import { orderComponents, packOrder, SETTLEMENT_LENS_ABI, type Order } from "@1delta-x/sdk";
 import {
   createPublicClient,
   defineChain,
@@ -65,6 +65,65 @@ export const MOC_QUEUE_ABI = [
     outputs: [{ type: "uint256" }],
   },
   { type: "function", name: "firstOperId", stateMutability: "view", inputs: [], outputs: [{ type: "uint256" }] },
+] as const;
+
+/**
+ * `UsdrifInventorySolver` (packages/solvers/src/inventory, task 32 Part 1): the redeem
+ * strategy's fill, its reads, and the `RedemptionInitiated` event that carries the MoC opId.
+ */
+export const USDRIF_SOLVER_ABI = [
+  {
+    type: "function",
+    name: "executeFillAndRedeem",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "order", type: "tuple", components: orderComponents },
+      { name: "sig", type: "bytes" },
+      { name: "fillAmountIn", type: "uint256" },
+      { name: "maxSpent", type: "uint256" },
+      { name: "qACmin", type: "uint256" },
+    ],
+    outputs: [
+      { name: "paid", type: "uint256[]" },
+      { name: "opId", type: "uint256" },
+    ],
+  },
+  {
+    type: "function",
+    name: "withdraw",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "token", type: "address" },
+      { name: "amount", type: "uint256" },
+      { name: "to", type: "address" },
+    ],
+    outputs: [],
+  },
+  { type: "function", name: "owner", stateMutability: "view", inputs: [], outputs: [{ type: "address" }] },
+  { type: "function", name: "operators", stateMutability: "view", inputs: [{ type: "address" }], outputs: [{ type: "bool" }] },
+  { type: "function", name: "maxOutflowPerFill", stateMutability: "view", inputs: [{ type: "address" }], outputs: [{ type: "uint256" }] },
+  { type: "function", name: "fillMinRate", stateMutability: "view", inputs: [{ type: "address" }, { type: "address" }], outputs: [{ type: "uint256" }] },
+  {
+    type: "function",
+    name: "outflowBudget",
+    stateMutability: "view",
+    inputs: [{ type: "address" }],
+    outputs: [
+      { name: "start", type: "uint64" },
+      { name: "used", type: "uint96" },
+      { name: "limit", type: "uint96" },
+    ],
+  },
+  {
+    type: "event",
+    name: "RedemptionInitiated",
+    inputs: [
+      { name: "opId", type: "uint256", indexed: true },
+      { name: "qTP", type: "uint256", indexed: false },
+      { name: "qACmin", type: "uint256", indexed: false },
+      { name: "execFee", type: "uint256", indexed: false },
+    ],
+  },
 ] as const;
 
 /** `OperType` in the MoC queue: {none, mintTC, redeemTC, mintTP, redeemTP, …}. */
@@ -462,10 +521,24 @@ export async function quoteUsdrifToUsdt0(c: Chain, cfg: Config, amountIn: bigint
   return result[0];
 }
 
-/** The wallet's USDT0 / USDRIF / RIF and MoC's oracle, for the RIF band (policy.ts `rifBand`). */
+/**
+ * The wallet's USDT0 / USDRIF / RIF and MoC's oracle, for the RIF band (policy.ts `rifBand`).
+ * With the redeem strategy on (`REDEEM_SOLVER`, ./redeem.ts) the solver's RIF and USDT0 are
+ * read too (`extRif` / `extUsdt0`): the redemptions deliver their RIF THERE, so a band that
+ * saw only the EOA would buy RIF the operator already holds and never drain it (task 32 B.4).
+ * They count in the band's value, never as the EOA's spendable float.
+ */
 export async function walletMix(c: Chain, cfg: Config): Promise<WalletMix> {
-  const [usdt0, usdrif, rif, pACtp] = await Promise.all([balanceOf(c, cfg.tokens.usdt0), balanceOf(c, cfg.tokens.usdrif), balanceOf(c, cfg.tokens.rif), mocPACtp(c, cfg)]);
-  return { usdt0, usdrif, rif, pACtp };
+  const solver = cfg.redeem?.solver;
+  const [usdt0, usdrif, rif, pACtp, extRif, extUsdt0] = await Promise.all([
+    balanceOf(c, cfg.tokens.usdt0),
+    balanceOf(c, cfg.tokens.usdrif),
+    balanceOf(c, cfg.tokens.rif),
+    mocPACtp(c, cfg),
+    solver ? balanceOf(c, cfg.tokens.rif, solver) : 0n,
+    solver ? balanceOf(c, cfg.tokens.usdt0, solver) : 0n,
+  ]);
+  return { usdt0, usdrif, rif, pACtp, ...(solver ? { extRif, extUsdt0 } : {}) };
 }
 
 /** USDT0 the 0.05 % pool wants for exactly `amountOut` USDRIF, quoted live. */

@@ -6,6 +6,7 @@ import {
   fetchOrders,
   fillReporter,
   fmtUnits,
+  LOW_RBTC_OPS,
   parseQuoteRequest,
   rifBand,
   walletMix,
@@ -522,6 +523,19 @@ export class FillerDO extends DurableObject<Env> {
       } catch (e) {
         summary.errors.push(`balances: ${errMsg(e)}`);
       }
+      // The redeem SOLVER's floats (task 32 B.7): USD₮0 below one max fill (the next
+      // full-size order falls back, not redemption-backed), RBTC below LOW_RBTC_OPS exec fees.
+      const rd = engine.redeem;
+      if (rd) {
+        try {
+          const f = await rd.readFloats(now);
+          if (f.lowUsdt0) await a.raise("low:solver-USDT0", `redeem solver ${rd.solver}: USD₮0 float ${fmtUnits(f.usdt0, 6)} below one max fill ${fmtUnits(f.maxFill, 6)}`, now);
+          if (f.lowRbtc) await a.raise("low:solver-RBTC", `redeem solver ${rd.solver}: RBTC float ${formatEther(f.rbtc)} below ${LOW_RBTC_OPS} MoC exec fees (${formatEther(f.execFee * LOW_RBTC_OPS)})`, now);
+          if (rd.subsidyLeftUsd6() === 0n) await a.raise("redeem:subsidy", `REDEMPTION_SUBSIDY_USD spent (${fmtUnits(rd.subsidySpentUsd6, 6)}): USDRIF sells now fall back, not redemption-backed`, now);
+        } catch (e) {
+          summary.errors.push(`redeem floats: ${errMsg(e)}`);
+        }
+      }
     }
   }
 
@@ -628,7 +642,11 @@ export class FillerDO extends DurableObject<Env> {
           : {};
         // Per API route source over the last hour: successes / timeouts / errors (counts only, no reasons: /status has those).
         const sources = engine ? { apiSources: engine.sourceHealth.snapshot(deps.now()) } : {};
-        return json({ ok: age !== null && age <= limit, lastTickAgeSeconds: age, ...cap, ...sources });
+        // Task 32 B.6: the redeem strategy's solver floats (as last read by the monitor — no
+        // RPC on this public path), its open MoC opIds, the subsidy spent and the count + USDRIF
+        // volume of redemption-backed fills. Absent while REDEEM_SOLVER is unset.
+        const redemption = engine?.redeem ? { redemption: engine.redeem.health() } : {};
+        return json({ ok: age !== null && age <= limit, lastTickAgeSeconds: age, ...cap, ...sources, ...redemption });
       }
       if (path === "/quote" && method === "POST") return await this.quote(request);
       if (path === "/status" && method === "GET") return json(await this.status());
@@ -677,6 +695,15 @@ export class FillerDO extends DurableObject<Env> {
         const r = await engine.rebalanceRifNow();
         this.log(`admin: rebalance-rif → ${r ? `${r.status}${r.reason ? ` (${r.reason})` : ""}` : "nothing to do"}`);
         return json(r ? { ...r, ...(r.reason ? { reason: redact(r.reason, rpcUrls(this.env)) } : {}) } : { status: "nothing to do" });
+      }
+      if (path === "/withdraw-solver-rif" && method === "POST") {
+        // Task 32 B.4 (a): the redeem solver's RIF to the operator EOA (the RIF band and rail's
+        // inventory). The solver's `withdraw` is owner-only: sent when the EOA is the owner,
+        // else the exact call is returned for the owner (status "owner-only").
+        const engine = await this.getEngine();
+        const r = await engine.withdrawSolverRifNow();
+        this.log(`admin: withdraw-solver-rif → ${r.status}${r.reason ? ` (${r.reason})` : ""}`);
+        return json(r.reason ? { ...r, reason: redact(r.reason, rpcUrls(this.env)) } : r);
       }
       if (path === "/pools" && method === "GET") {
         // The route strategy's pool graph; `?refresh=1` re-discovers it first (~3 eth_calls).
@@ -834,6 +861,7 @@ export class FillerDO extends DurableObject<Env> {
           return [k, { ...v, ...(last !== undefined ? { lastError: redact(last, rpcUrls(this.env)) } : {}) }];
         }),
       ),
+      redemption: engine.redeem ? engine.redeem.health() : null,
       rifRail:
         cfg.policy.sellRif || cfg.policy.buyRif
           ? {

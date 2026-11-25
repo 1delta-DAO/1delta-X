@@ -430,6 +430,13 @@ export interface WalletMix {
   usdrif: bigint;
   rif: bigint;
   pACtp: bigint;
+  /**
+   * RIF / USDT0 the operator holds OUTSIDE the EOA — the redeem strategy's solver, where
+   * every redemption delivers its RIF (task 32 B.4). Counted in {@link rifBand}'s value and
+   * share; never in what the EOA can spend or deliver (`rif` / `usdt0` stay the EOA's).
+   */
+  extRif?: bigint;
+  extUsdt0?: bigint;
 }
 
 /** USD value (18 dec) of `rif` at the MoC oracle (USDRIF ≈ $1). */
@@ -443,8 +450,8 @@ export function rifValue18(rif: bigint, pACtp: bigint): bigint {
  * share (`gap18` > 0: below target, buy that much; < 0: above, sell).
  */
 export function rifBand(m: WalletMix, p: Pick<Policy, "rifShareTargetBps">): { total18: bigint; rif18: bigint; shareBps: bigint; gap18: bigint } {
-  const rif18 = rifValue18(m.rif, m.pACtp);
-  const total18 = m.usdt0 * USDT0_TO_18 + m.usdrif + rif18;
+  const rif18 = rifValue18(m.rif + (m.extRif ?? 0n), m.pACtp);
+  const total18 = (m.usdt0 + (m.extUsdt0 ?? 0n)) * USDT0_TO_18 + m.usdrif + rif18;
   const shareBps = total18 === 0n ? 0n : (rif18 * 10_000n) / total18;
   return { total18, rif18, shareBps, gap18: (total18 * p.rifShareTargetBps) / 10_000n - rif18 };
 }

@@ -3,6 +3,7 @@ import type { GuardState } from "./guard";
 import type { PoolGraphState } from "./poolGraph";
 import type { QuoteBookState } from "./quote";
 import type { RebalanceState } from "./rebalance";
+import type { RedeemState } from "./redeem";
 
 /**
  * Where the filler keeps its durable state: a JSON document store. The Node CLI
@@ -49,6 +50,8 @@ export interface FillerState {
   /** Shared gas budget, per-order backoff and the one outstanding tx. */
   guard?: GuardState;
   rebalance?: RebalanceState;
+  /** The redeem strategy's subsidy ledger, counters and the solver's open MoC ops (./redeem.ts). */
+  redeem?: RedeemState;
   /** Round-robin cursor over the book: the last order hash evaluated. */
   cursor?: string;
   recent?: RecentEvent[];

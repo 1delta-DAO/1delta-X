@@ -4,13 +4,15 @@ import { AUCTION_RECHECK_MS, legacyRouteConfig, type Config } from "./config";
 import { dispatch, type Strategy } from "./dispatch";
 import { Filler, type FillOutcome } from "./filler";
 import { GasRatios } from "./gasRatio";
-import { GAS, Guard, resolvePending as resolveTx, type PendingTx, type Resolution } from "./guard";
+import { estimateAndBroadcast, GAS, Guard, resolvePending as resolveTx, type PendingTx, type Resolution } from "./guard";
 import type { BookEntry } from "./intake";
 import { permitStage } from "./permit";
 import { Budget, isFixedPrice, windowEndMs, type Verdict } from "./policy";
 import { QuoteBook, Quoter, type QuoteRequest, type QuoteResult } from "./quote";
 import { Rebalancer, type RebalanceOutcome } from "./rebalance";
 import { SPOT_BUDGET_KEY, SpotFiller } from "./spot";
+import { fillRoute } from "./fillRoute";
+import { RedeemFiller } from "./redeem";
 import { ROUTE_FILLS, RouteFiller } from "./routeFiller";
 import { SourceHealth } from "./sourceHealth";
 import { sanitize } from "./sanitize";
@@ -137,6 +139,10 @@ export class Engine {
   readonly routeBudget: Budget;
   readonly filler?: Filler;
   readonly route?: RouteFiller;
+  /** The redeem strategy (REDEEM_SOLVER, ./redeem.ts): USDRIF → USD₮0 fills backed by a same-tx MoC redemption. */
+  readonly redeem?: RedeemFiller;
+  /** The spot reserves (when configured), for the redeem strategy's best-other-route price. */
+  private spot?: SpotFiller;
   /** Route strategies for AGGREGATOR_SOLVER_LEGACY instances (orders that name them only). */
   readonly legacyRoutes: RouteFiller[] = [];
   readonly rebalancer: Rebalancer;
@@ -186,8 +192,19 @@ export class Engine {
     this.routeBudget = new Budget({ [ROUTE_FILLS]: cfg.route?.hourlyFills ?? 0n }, state.routeSpends ?? []);
     this.guard.register("inventory", this.budget);
     this.guard.register("route", this.routeBudget);
-    // Strategy order: inventory first, route second (see dispatch.ts). Both share
-    // ONE guard: the hourly RBTC gas budget, MAX_GAS_PRICE_GWEI, the backoff.
+    // Strategy order: REDEEM first (its pair only — USDRIF → USD₮0 — so that a maker's
+    // USDRIF is redeemed in the fill whenever it can be, task 32 B.2), then inventory, then
+    // route (see dispatch.ts). All share ONE guard: the hourly RBTC gas budget,
+    // MAX_GAS_PRICE_GWEI, the backoff. The redeem strategy's price ceiling is "no worse than
+    // the best other route", so it reads the other two lazily ({@link altGross}).
+    if (cfg.redeem) {
+      const rd = new RedeemFiller(cfg, chain, this.guard, this.gasRatios, log, { ...(state.redeem ?? {}) }, mark, {
+        altGross: (a, b, n) => this.altGross(a, b, n),
+        rbtcToUsd6: (wei) => this.priceUsd6(cfg.wrbtc, wei),
+      });
+      this.redeem = rd;
+      this.strategies.push({ name: "redeem", consider: (e) => rd.consider(e), accepts: (e) => rd.accepts(e) });
+    }
     if (cfg.strategies.inventory) {
       const f = new Filler(cfg, chain, this.budget, log, mark, this.guard, this.gasRatios);
       this.filler = f;
@@ -215,10 +232,11 @@ export class Engine {
     const route = this.route;
     const dexQuote = route ? (a: Address, b: Address, n: bigint) => route.dexQuote(a, b, n) : undefined;
     if (this.filler && route && cfg.policy.spot.reserves.length > 0) {
-      this.filler.attachSpot(new SpotFiller(cfg, chain, this.budget, this.guard, this.gasRatios, { dexQuote: dexQuote!, dexQuoteFee: (a, b, n) => route.dexQuoteFee(a, b, n), nativeToToken: (w, t) => route.nativeToToken(w, t) }));
+      this.spot = new SpotFiller(cfg, chain, this.budget, this.guard, this.gasRatios, { dexQuote: dexQuote!, dexQuoteFee: (a, b, n) => route.dexQuoteFee(a, b, n), nativeToToken: (w, t) => route.nativeToToken(w, t) });
+      this.filler.attachSpot(this.spot);
     }
     this.rebalancer = new Rebalancer(cfg, chain, log, this.guard, { ...(state.rebalance ?? {}) }, mark, dexQuote);
-    this.quoter = new Quoter(cfg, chain, this.guard, this.quotes, { route: this.route, inventory: this.filler }, this.now, (m) => this.o.log(m));
+    this.quoter = new Quoter(cfg, chain, this.guard, this.quotes, { route: this.route, inventory: this.filler, redeem: this.redeem }, this.now, (m) => this.o.log(m));
     this.cursor = state.cursor;
     this.filledUsd6 = state.filledUsd6 !== undefined && /^\d+$/.test(state.filledUsd6) ? BigInt(state.filledUsd6) : undefined;
     this.recentEvents = [...(state.recent ?? [])];
@@ -268,6 +286,21 @@ export class Engine {
     return this.route?.dexQuote(token, k.usdt0, amount);
   }
 
+  /**
+   * The most another strategy would pay for `amount` of `tokenIn` in `tokenOut` before its
+   * own gas, at the latest block (the redeem strategy's price ceiling, ./redeem.ts): the
+   * best pool route's output, or the spot reserve's fee-shared value when it is higher and
+   * the pair is spot's.
+   */
+  async altGross(tokenIn: Address, tokenOut: Address, amount: bigint): Promise<bigint | undefined> {
+    const [dex, spot] = await Promise.all([
+      this.route?.dexQuote(tokenIn, tokenOut, amount).catch(() => undefined),
+      this.spot?.isSpotPair(tokenIn, tokenOut) ? this.spot.marketValue(tokenIn, tokenOut, amount).catch(() => undefined) : undefined,
+    ]);
+    if (dex === undefined) return spot;
+    return spot !== undefined && spot > dex ? spot : dex;
+  }
+
   /** USD (6 dec) of one fill, from its legs (./totalCap.ts `fillUsd6`). */
   fillUsd6(leg: { payToken?: string | null; paid?: string | null; recvToken?: string | null; received?: string | null }): Promise<bigint | undefined> {
     return fillUsd6(this.cfg, leg, (t, a) => this.priceUsd6(t, a));
@@ -294,6 +327,7 @@ export class Engine {
       routeSpends: this.routeBudget.toJSON(),
       guard: this.guard.toJSON(),
       rebalance: this.rebalancer.state,
+      ...(this.redeem ? { redeem: this.redeem.state } : {}),
       ...(this.cursor ? { cursor: this.cursor } : {}),
       recent: this.recentEvents,
       ...(ownFills.length ? { ownFills } : {}),
@@ -380,6 +414,7 @@ export class Engine {
           this.dirty = true;
         }
         // A redemption or a mint waits in the MoC queue: the rebalancer holds until it executes.
+        // (The EOA's own ops only: the redeem SOLVER's are tracked apart, ./redeem.ts — B.5.)
         if (p.kind === "redeem" || p.kind === "mint") {
           try {
             await this.rebalancer.onRedeemMined(now);
@@ -397,6 +432,7 @@ export class Engine {
           }
         }
         this.record({ type: p.kind === "fill" ? "filled" : "sent", strategy: p.strategy, kind: p.kind, orderHash: p.orderHash, tx: p.hash, reason: p.kind === "fill" ? undefined : "mined" });
+        if (p.kind === "fill") this.redeem?.noteOtherFill(p);
         break;
       case "reverted":
         this.o.log(`✗ ${who} ${what} ${p.hash} reverted on-chain — ${p.kind === "fill" ? "order" : "action"} backed off`);
@@ -416,6 +452,14 @@ export class Engine {
         break;
       case "waiting":
         break;
+    }
+    // The redeem strategy settles its subsidy and reads the MoC opId off its own receipts.
+    if (this.redeem && p.strategy === "redeem" && res.status !== "waiting" && res.status !== "timeout") {
+      try {
+        await this.redeem.onResolved(res);
+      } catch (e) {
+        this.o.log(`redeem: receipt bookkeeping failed: ${errMsg(e)}`);
+      }
     }
     if (res.status !== "waiting") await this.emit({ type: "resolved", resolution: res });
     await this.saveIfDirty();
@@ -563,6 +607,22 @@ export class Engine {
           p = { ...p, bookFillable: fillable };
           this.guard.setPending(p);
         }
+        // Stamp the fill's route (./fillRoute.ts, the redemption report's vocabulary), and on
+        // a USDRIF → USD₮0 fill another strategy took, why it is NOT redemption-backed.
+        if (p.kind === "fill" && p.orderHash?.toLowerCase() === h) {
+          const info = { ...(p.info ?? {}) };
+          info.route ??= fillRoute({
+            by: p.strategy === "redeem" ? "redeem" : p.strategy === "route" ? "route" : "eoa",
+            ...(p.strategy === "inventory" ? { spot: /^spot /.test(info.tag ?? "") } : {}),
+            spotMaxUsd6: this.cfg.policy.spot.maxTicketUsd6,
+          });
+          if (this.redeem && p.strategy !== "redeem" && this.redeem.isPair(e.announce.order)) {
+            info.fallback = this.redeem.fallbackReason(h) ?? "not redemption-backed: the redeem strategy did not take it";
+            this.o.log(`· [redeem] ${p.orderHash} goes ${info.route} via ${p.strategy}: ${info.fallback}`);
+          }
+          p = { ...p, info };
+          this.guard.setPending(p);
+        }
         await this.emit({ type: "sent", pending: p });
         return { evaluated, outcomes, sent: p, held };
       }
@@ -596,6 +656,31 @@ export class Engine {
     } catch (err) {
       return { outcome: { orderHash: e.orderHash, status: "failed", reason: `permit stage: ${errMsg(err)}` } };
     }
+  }
+
+  /**
+   * Admin (task 32 B.4, option (a)): move the RIF the redemptions delivered to the redeem
+   * SOLVER to this EOA, where the RIF band and the rail use it — never sold on a DEX. The
+   * solver's `withdraw` is OWNER-only: sent when this EOA is the owner, otherwise the exact
+   * call is returned for the owner to send. Refused while another tx is outstanding.
+   */
+  async withdrawSolverRifNow(): Promise<{ status: "sent" | "dry-run" | "skipped" | "owner-only" | "failed"; reason?: string; tx?: string; amount?: string; call?: { to: string; data: string; owner: string } }> {
+    const rd = this.redeem;
+    if (!rd) return { status: "skipped", reason: "the redeem strategy is off (REDEEM_SOLVER unset)" };
+    if (this.guard.pending) return { status: "skipped", reason: `tx ${this.guard.pending.hash} outstanding` };
+    const w = await rd.withdrawRifCall();
+    if (w.amount === 0n) return { status: "skipped", reason: "no RIF on the solver", amount: "0" };
+    const call = { to: w.to, data: w.data, owner: w.owner };
+    if (!w.sendable) {
+      const how = `cast send ${w.to} 'withdraw(address,uint256,address)' ${this.cfg.tokens.rif} ${w.amount} ${this.chain.me}`;
+      return { status: "owner-only", reason: `withdraw is owner-only: send it from the solver's owner ${w.owner} (${how})`, amount: w.amount.toString(), call };
+    }
+    if (this.cfg.dryRun) return { status: "dry-run", amount: w.amount.toString(), call };
+    const r = await estimateAndBroadcast(this.chain, this.guard, { to: w.to, data: w.data, kind: "withdraw", strategy: "rebalance", backoffKey: "rebalance:withdraw-solver-rif", info: { note: `withdraw ${w.amount} RIF from the redeem solver to the operator` } });
+    if (r.kind !== "sent") return { status: r.kind === "failed" ? "failed" : "skipped", reason: r.reason, amount: w.amount.toString() };
+    if (this.guard.pending) await this.emit({ type: "sent", pending: this.guard.pending });
+    await this.saveIfDirty();
+    return { status: "sent", tx: r.tx, amount: w.amount.toString() };
   }
 
   /** One rebalancer step (redeem USDRIF / sell RIF), at most one tx. Inventory strategy only. */
@@ -644,6 +729,12 @@ export class Engine {
         rep.resolution = await this.resolvePending();
       } catch (e) {
         rep.errors.push(`resolve: ${errMsg(e)}`);
+      }
+      // The redeem solver's MoC ops: dropped once the queue head passes them (≤ 1 read / 30 s, only while one is open).
+      try {
+        await this.redeem?.refreshOps(this.now());
+      } catch (e) {
+        rep.errors.push(`redeem ops: ${errMsg(e)}`);
       }
       if (this.guard.pending) {
         rep.pending = true;

@@ -153,6 +153,15 @@ export class SpotFiller {
     return { value: feeShared(q.amount, q.feePpm, this.cfg.policy.spot.feeShareBps), pool: q.amount };
   }
 
+  /**
+   * What spot would pay for `amount` of `tokenIn` in `tokenOut` before gas — the pool output
+   * with SPOT_FEE_SHARE_BPS of its fee handed back (the redeem strategy's best-other-route
+   * price, engine.ts `altGross`). `undefined` with no pool quote.
+   */
+  async marketValue(tokenIn: Address, tokenOut: Address, amount: bigint): Promise<bigint | undefined> {
+    return (await this.value(tokenIn, tokenOut, amount))?.value;
+  }
+
   /** USD₮0 (6 dec) value of `amount` of `token`: 1:1 for USD₮0, else the pool quote into it. */
   private async usd6(token: Address, amount: bigint): Promise<bigint | undefined> {
     if (lc(token) === lc(this.cfg.tokens.usdt0)) return amount;
