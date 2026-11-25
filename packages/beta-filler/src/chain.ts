@@ -340,6 +340,33 @@ function atGasPrice(gasPrice: bigint | undefined): object {
   return gasPrice === undefined ? {} : { gasPrice };
 }
 
+/** The latest block a preview is priced at: its number and timestamp (unix seconds). */
+export interface Head {
+  number: bigint;
+  timestamp: bigint;
+}
+
+/**
+ * The latest block's number and timestamp, or `undefined` when the node gives none
+ * (no `getBlock`, a failed read, a field missing): the caller then falls back to the
+ * wall clock. A lens preview read at "latest" is priced at THIS block's timestamp,
+ * which on Rootstock runs up to one block (~30 s) behind the wall clock. Read BEFORE
+ * the preview, it is the preview's block or an older one: a block mined in between
+ * only makes a timestamp gate err towards "still decaying" (the live patch), which
+ * pays the live owed and so can never overpay.
+ */
+export async function readHead(pub: Partial<Pick<PublicClient, "getBlock">>): Promise<Head | undefined> {
+  if (!pub.getBlock) return undefined;
+  try {
+    const b = (await pub.getBlock({ blockTag: "latest" })) as { number?: unknown; timestamp?: unknown } | null;
+    const number = quantity(b?.number);
+    const timestamp = quantity(b?.timestamp);
+    return number !== undefined && timestamp !== undefined && timestamp > 0n ? { number, timestamp } : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function previewFill(
   c: Chain,
   lens: Address,

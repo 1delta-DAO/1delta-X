@@ -217,7 +217,7 @@ Each item stands alone; check that it is still open before starting it.
    take the order at the signed price and keep the route's margin. Name our solver with the
    market's window when the quote's `strategy` is `route`; keep plain pull for `inventory`
    quotes (the EOA fills those and would be locked out by a window naming the solver).
-4. [ ] **Live-decay patch gated on the wall clock** (amount-mismatch review 2026-10-19).
+4. [x] **Live-decay patch gated on the wall clock** (amount-mismatch review 2026-10-19).
    `routeFiller.ts` decides `patchesLiveOutput` from `Date.now()`, while the preview is
    priced at the latest block (~30 s behind). In the last block of a direct Dutch SELL the
    plan goes non-live and the filler overpays by up to one block of decay (0.64 USD₮0 on a
