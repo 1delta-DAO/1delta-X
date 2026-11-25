@@ -428,6 +428,24 @@ export interface SpotPolicy {
   hourlyUsd6: bigint;
   /** `SPOT_SLIPPAGE_BPS` (default 50): the rebalance swap's floor under its quote. */
   slippageBps: bigint;
+  /**
+   * RBTC OUT (task 32 Part 2): the NativeUnwrapModule a spot ticket may name to receive raw
+   * RBTC in the fill — the app's PULL shape (the WRBTC leg to the module + one MAKE item that
+   * unwraps it to the maker, policy.ts `nativeOutShape`). The wallet pays the WRBTC leg out of
+   * its reserve exactly as for a WRBTC ticket (`fillUpTo` runs the item after the delivery,
+   * fork-proven against the live Settlement and module: e2e/spot-fork.sh NATIVE_OUT=1). Same
+   * knob as the route's: `NATIVE_UNWRAP_MODULE` (unset = the Rootstock deployment, "" = off).
+   */
+  nativeUnwrap?: Address;
+  /**
+   * `SPOT_NATIVE_GAS` (default 35000): what the unwrap item adds to a spot fill — the module
+   * call, `WRBTC.withdraw` and the native send. Measured on a Rootstock fork against the live
+   * Settlement and module (e2e/spot-fork.sh, 2026-11-25, 20 USD₮0 → WRBTC to a fresh maker):
+   * estimate 203,729 vs 171,191 for the WRBTC fill (+32.5k), receipt 169,657 vs 157,019
+   * (+12.6k). Charged on top of SPOT_CHARGE_GAS (quote) and SPOT_FILL_GAS (pre-simulation
+   * gate) until the `+native` spot shape has receipts of its own.
+   */
+  nativeGas: bigint;
 }
 
 /** `SPOT_RESERVES`: `token:targetUsd:fee[:bandBps]` entries (fee = the token/USD₮0 pool tier). */
@@ -1001,6 +1019,8 @@ export function loadConfig(env: Env): Config {
       rebalanceGas: uint(env, "SPOT_REBALANCE_GAS", 0),
       hourlyUsd6: fixed(env, "SPOT_HOURLY_USD", "1000", USDT0_DECIMALS),
       slippageBps: bps(env, "SPOT_SLIPPAGE_BPS", 50),
+      ...(nativeUnwrapOf(env) ? { nativeUnwrap: nativeUnwrapOf(env)! } : {}),
+      nativeGas: uint(env, "SPOT_NATIVE_GAS", 35_000),
     },
   };
   if (!(policy.rifShareLowBps <= policy.rifShareTargetBps && policy.rifShareTargetBps <= policy.rifShareHighBps && policy.rifShareHighBps <= 10_000n)) {

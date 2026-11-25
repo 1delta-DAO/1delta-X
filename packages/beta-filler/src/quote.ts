@@ -50,6 +50,15 @@ export type Delivery = "direct" | "pull";
  * routing can beat the pools by more than the pull fill's extra gas.
  */
 export type RequestDelivery = Delivery | "auto";
+/**
+ * How an RBTC receipt is delivered in the fill, as the quote priced it (the app signs that one):
+ * `balance` = the `NativeBalance` view on a DIRECT order (the solver unwraps and sends);
+ * `unwrap` = the NativeUnwrapModule MAKE item on a PULL order (the wallet pays WRBTC to the
+ * module, the item unwraps it to the maker).
+ */
+export type NativeShape = "balance" | "unwrap";
+/** `nativeNote` when a large RBTC-out `auto` quote leaves the API routes out (they fill pull orders through the solver only). */
+export const NATIVE_NO_API_ROUTES = "api-routes-wrbtc-only";
 export type QuoteSide = "sell" | "buy";
 
 export interface QuoteRequest {
@@ -71,10 +80,17 @@ export interface QuoteRequest {
    */
   funding?: "permit" | "approval";
   /**
-   * The maker receives raw RBTC (task 30): `tokenOut` is WRBTC (what the route ends in) and
-   * the order signs the `NativeBalance` view as its output token, DIRECT to the solver,
-   * which unwraps and sends the coin. Always DIRECT (an `auto` request resolves to it, a
-   * `pull` one is refused); route only, at + NATIVE_DIRECT_GAS until learned.
+   * The maker receives raw RBTC, inside the fill. `tokenOut` is WRBTC (what every path pays
+   * out) and the delivery picks the order shape the quote prices:
+   *   • `direct` — the `NativeBalance` view as the output token, DIRECT to the solver, which
+   *     unwraps and sends the coin (task 30): the pool routes, + NATIVE_DIRECT_GAS until learned;
+   *   • `pull` — the NativeUnwrapModule shape (the WRBTC leg to the module + one MAKE item
+   *     that unwraps it to the maker, task 28): spot's WRBTC reserve only (`fillUpTo` from the
+   *     wallet), + SPOT_NATIVE_GAS until learned;
+   *   • `auto` — both, the better net wins; the result names the shape (`nativeShape`).
+   * The API routes (Sushi, Nordstern, SwaptoX) fill pull orders through the solver, which
+   * cannot run the unwrap item on the live Settlement: they never price an RBTC receipt, and
+   * a large `auto` quote says so (`nativeNote`).
    */
   nativeOut?: boolean;
 }
@@ -100,6 +116,8 @@ export interface PricedCandidate {
   permitGasUnits?: bigint;
   /** Where the price comes from: `oku` (n hops), `sushi`, `nordstern`, `swaptox`, `inventory`. */
   source: string;
+  /** An RBTC-out candidate's order shape: `balance` = the NativeBalance view (direct), `unwrap` = the NativeUnwrapModule item (pull). */
+  native?: NativeShape;
   hops?: number;
   /** A pool route's hops: tokens in swap order, each hop's fee tier and venue (`oku` / `sushi-v3`). */
   path?: { tokens: Address[]; fees: number[]; venues: string[] };
@@ -132,8 +150,12 @@ export interface QuoteResult {
   /** Unix seconds. */
   validUntil: number;
   strategy: "route" | "inventory";
-  /** Priced for a native order (echo of the request): sign the NativeBalance shape, DIRECT. */
+  /** Priced for a native order (echo of the request); `nativeShape` says which order shape to sign. */
   nativeOut?: boolean;
+  /** The RBTC-out shape priced: `balance` (NativeBalance view, sign DIRECT) or `unwrap` (NativeUnwrapModule item, sign PULL). */
+  nativeShape?: NativeShape;
+  /** Set to {@link NATIVE_NO_API_ROUTES} when the API routes were left out because they cannot deliver RBTC in the fill. */
+  nativeNote?: string;
   route: { source: string; hops?: number; path?: { tokens: Address[]; fees: number[]; venues: string[] }; gas?: bigint; estimate?: bigint };
 }
 
@@ -220,7 +242,6 @@ export function parseQuoteRequest(raw: unknown, cfg: Pick<Config, "chainId" | "r
   if (eq(tokenIn, tokenOut)) return { ok: false, reason: "tokenIn equals tokenOut" };
   if (o.funding !== undefined && o.funding !== "permit" && o.funding !== "approval") return { ok: false, reason: 'funding must be "permit" or "approval"' };
   if (o.nativeOut !== undefined && typeof o.nativeOut !== "boolean") return { ok: false, reason: "nativeOut must be a boolean" };
-  if (o.nativeOut === true && o.delivery === "pull") return { ok: false, reason: "nativeOut orders are direct delivery (the NativeBalance view cannot be pulled)" };
   return {
     ok: true,
     req: {
@@ -229,8 +250,8 @@ export function parseQuoteRequest(raw: unknown, cfg: Pick<Config, "chainId" | "r
       tokenOut,
       amountIn,
       side: o.side,
-      // Native delivery is DIRECT: an `auto` request resolves to it.
-      delivery: o.nativeOut === true ? "direct" : o.delivery,
+      // Native delivery: `direct` = the NativeBalance shape, `pull` = the unwrap item, `auto` = both.
+      delivery: o.delivery,
       ...(marketId ? { marketId } : {}),
       ...(maker ? { maker } : {}),
       ...(o.funding === "permit" ? { funding: "permit" as const } : {}),
@@ -375,7 +396,7 @@ function randomId(): string {
  * issued quote in the {@link QuoteBook}. Stateless otherwise (a short result cache).
  */
 export class Quoter {
-  private readonly cache = new Map<string, { at: number; priced: PricedCandidate[]; gasPrice: bigint }>();
+  private readonly cache = new Map<string, { at: number; priced: PricedCandidate[]; gasPrice: bigint; nativeNote?: string }>();
   private lastGasPrice: { at: number; wei: bigint } | undefined;
 
   constructor(
@@ -393,11 +414,11 @@ export class Quoter {
   }
 
   /** Price every applicable strategy for `req` (cached for QUOTE_CACHE_MS per identical request). */
-  private async price(req: QuoteRequest): Promise<{ priced: PricedCandidate[]; gasPrice: bigint; reasons: string[] }> {
+  private async price(req: QuoteRequest): Promise<{ priced: PricedCandidate[]; gasPrice: bigint; reasons: string[]; nativeNote?: string }> {
     const key = `${req.tokenIn}:${req.tokenOut}:${req.amountIn}:${req.delivery}:${req.funding ?? "approval"}:${req.nativeOut ? "native" : "wrapped"}`.toLowerCase();
     const at = this.now();
     const hit = this.cache.get(key);
-    if (hit && at - hit.at < this.policy().cacheMs) return { priced: hit.priced, gasPrice: hit.gasPrice, reasons: [] };
+    if (hit && at - hit.at < this.policy().cacheMs) return { priced: hit.priced, gasPrice: hit.gasPrice, reasons: [], ...(hit.nativeNote ? { nativeNote: hit.nativeNote } : {}) };
     // An RPC hiccup on the gas price must not sink the quote: reuse the last good read
     // for up to {@link GAS_PRICE_STALE_MS} (Rootstock's minimum gas price moves rarely
     // and slowly; the FILL re-reads it live before sending anything).
@@ -425,8 +446,9 @@ export class Quoter {
     const { route, inventory } = this.strategies;
     // Both strategies price in PARALLEL (they were awaited one after the other).
     const t1 = Date.now();
-    const [rr, ri, rp] = await Promise.all([
-      route
+    const [rr, ri, rp, noApi] = await Promise.all([
+      // RBTC out on PULL is the unwrap item, which only spot fills: no route then.
+      route && !(req.nativeOut && req.delivery === "pull")
         ? route
             .quoteRoute({
               tokenIn: req.tokenIn,
@@ -437,15 +459,20 @@ export class Quoter {
               permit: req.funding === "permit",
               ...(req.nativeOut ? { nativeOut: true } : {}),
             })
-            .then((r) => (r.ok ? { ...r, candidate: { ...r.candidate, delivery: req.delivery === "pull" ? ("pull" as const) : ("direct" as const) } } : r))
+            .then((r) =>
+              r.ok
+                ? { ...r, candidate: { ...r.candidate, delivery: req.delivery === "pull" ? ("pull" as const) : ("direct" as const), ...(req.nativeOut ? { native: "balance" as const } : {}) } }
+                : r,
+            )
             .catch((e: unknown) => ({ ok: false as const, reason: `route: ${(e as Error).message?.split("\n")[0] ?? e}` }))
         : undefined,
       // The inventory EOA fills PULL orders only (an EOA cannot run a delta-verify callback).
       // A permit-funded one only through spot, which relays the permit first (./spot.ts).
-      // ...nor a native-out one (its item shape is the route's alone).
-      inventory && req.delivery !== "direct" && !req.nativeOut
+      // An RBTC-out one only through spot too: the NativeUnwrapModule item shape, which the
+      // wallet's `fillUpTo` runs after paying the WRBTC leg (fork-proven, e2e/spot-fork.sh).
+      inventory && req.delivery !== "direct"
         ? inventory
-            .quoteInventory(req.tokenIn, req.tokenOut, req.amountIn, gasPrice, req.funding === "permit")
+            .quoteInventory(req.tokenIn, req.tokenOut, req.amountIn, gasPrice, req.funding === "permit", !!req.nativeOut)
             .then((r) => (r.ok ? { ...r, candidate: { ...r.candidate, delivery: "pull" as const } } : r))
             .catch((e: unknown) => ({ ok: false as const, reason: `inventory: ${(e as Error).message?.split("\n")[0] ?? e}` }))
         : undefined,
@@ -465,6 +492,16 @@ export class Quoter {
             )
             .catch((e: unknown) => ({ ok: false as const, reason: `route (pull): ${(e as Error).message?.split("\n")[0] ?? e}` }))
         : undefined,
+      // ...but not for RBTC out: the API routes fill pull orders through the solver, which
+      // cannot run the unwrap item on the live Settlement (matchSettle refuses a pre-funded
+      // MAKE, PostInputs refuses items). A ticket large enough that they WOULD have been
+      // asked says so, so the app can tell the maker the RBTC price is the pools' price.
+      route && req.delivery === "auto" && req.nativeOut
+        ? route
+            .autoPullWorthIt(req.tokenIn, req.amountIn)
+            .then((go) => (go ? NATIVE_NO_API_ROUTES : undefined))
+            .catch(() => undefined)
+        : undefined,
     ]);
     for (const r of [rr, ri, rp]) {
       if (!r) continue;
@@ -474,15 +511,15 @@ export class Quoter {
     const tAll = Date.now() - t0;
     if (tAll > SLOW_QUOTE_MS) this.log(`quote slow: ${tAll} ms (gas price ${tGas} ms, strategies ${Date.now() - t1} ms) ${req.delivery} ${req.tokenIn.slice(0, 8)}→${req.tokenOut.slice(0, 8)}`);
     if (this.cache.size > 200) this.cache.clear();
-    if (priced.length) this.cache.set(key, { at, priced, gasPrice });
-    return { priced, gasPrice, reasons };
+    if (priced.length) this.cache.set(key, { at, priced, gasPrice, ...(noApi ? { nativeNote: noApi } : {}) });
+    return { priced, gasPrice, reasons, ...(noApi ? { nativeNote: noApi } : {}) };
   }
 
   async quote(req: QuoteRequest): Promise<Verdict<{ quote: QuoteResult }>> {
     const p = this.policy();
     if (!p.enabled) return { ok: false, reason: "quotes disabled" };
     if (req.chainId !== this.cfg.chainId) return { ok: false, reason: `chainId must be ${this.cfg.chainId}` };
-    const { priced, gasPrice, reasons } = await this.price(req);
+    const { priced, gasPrice, reasons, nativeNote } = await this.price(req);
     let best: { c: PricedCandidate; n: ReturnType<typeof netQuote> } | undefined;
     for (const c of priced) {
       const n = netQuote({ grossOut: c.grossOut, costOut: c.costOut, gasMarginBps: p.gasMarginBps, toleranceBps: p.toleranceBps, capOut: c.capOut });
@@ -518,7 +555,8 @@ export class Quoter {
       issuedAt,
       validUntil,
       strategy: best.c.strategy,
-      ...(req.nativeOut ? { nativeOut: true } : {}),
+      ...(req.nativeOut ? { nativeOut: true, nativeShape: best.c.native ?? "balance" } : {}),
+      ...(req.nativeOut && nativeNote ? { nativeNote } : {}),
       route: {
         source: best.c.source,
         ...(best.c.hops !== undefined ? { hops: best.c.hops } : {}),
@@ -532,8 +570,9 @@ export class Quoter {
       {
         id: quote.quoteId,
         tokenIn: req.tokenIn.toLowerCase(),
-        // A native quote binds the order's NativeBalance leg, not the WRBTC it was routed as.
-        tokenOut: (req.nativeOut && this.cfg.route?.nativeBalance ? this.cfg.route.nativeBalance : req.tokenOut).toLowerCase(),
+        // A NativeBalance quote binds the order's view leg, not the WRBTC it was routed as (an
+        // unwrap-item quote is spot's, which gates every fill itself and binds no quote).
+        tokenOut: (req.nativeOut && quote.nativeShape === "balance" && this.cfg.route?.nativeBalance ? this.cfg.route.nativeBalance : req.tokenOut).toLowerCase(),
         amountIn: req.amountIn.toString(),
         amountOut: quote.amountOut.toString(),
         ...(req.maker ? { maker: req.maker.toLowerCase() } : {}),

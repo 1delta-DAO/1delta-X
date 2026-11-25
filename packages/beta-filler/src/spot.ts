@@ -103,12 +103,37 @@ export class SpotFiller {
     return this.enabled && lc(tokenIn) !== lc(tokenOut) && this.isSpotToken(tokenIn) && this.isSpotToken(tokenOut) && !claimedPair(tokenIn, tokenOut, this.cfg);
   }
 
-  /** Zero-RPC classification: the plain shape, PULL, fillable by us now, a spot pair; `permit` = a gasless maker's to relay first. */
-  classify(entry: BookEntry, me: Address): Verdict<{ tokenIn: Address; tokenOut: Address; permit?: Erc2612Permit }> {
+  /**
+   * RBTC OUT: the NativeUnwrapModule spot tickets may name (SpotPolicy.nativeUnwrap), with
+   * the wrapped coin its leg must carry. Undefined = native-out tickets are not spot's.
+   */
+  private get nativeUnwrap(): { module: Address; wrapped: Address } | undefined {
+    const m = this.cfg.policy.spot.nativeUnwrap;
+    return m ? { module: m, wrapped: this.cfg.wrbtc } : undefined;
+  }
+
+  /** Whether spot quotes and fills RBTC-out tickets (the NativeUnwrapModule shape) paying `tokenOut`: WRBTC, a reserve. */
+  nativeOutOn(tokenOut: Address): boolean {
+    return this.enabled && !!this.nativeUnwrap && lc(tokenOut) === lc(this.cfg.wrbtc) && !!this.reserveOf(tokenOut);
+  }
+
+  /**
+   * Zero-RPC classification: the plain shape, PULL, fillable by us now, a spot pair; `permit` = a gasless maker's to relay first.
+   * `nativeOut`: the RBTC-out shape (the WRBTC leg to the NativeUnwrapModule + its one MAKE
+   * item, policy.ts `nativeOutShape`): the wallet pays the WRBTC leg as for any WRBTC ticket
+   * and the item unwraps it to the maker inside the same `fillUpTo` (Settlement delivers the
+   * outputs before it runs the items).
+   */
+  classify(entry: BookEntry, me: Address): Verdict<{ tokenIn: Address; tokenOut: Address; permit?: Erc2612Permit; nativeOut?: boolean }> {
     const order = entry.announce.order;
-    const shape = plainShape(order, { hasPermitBatch: !!entry.announce.permitBatch, sigless: !!entry.announce.sigless });
+    const native = this.nativeUnwrap;
+    const shape = plainShape(order, { hasPermitBatch: !!entry.announce.permitBatch, sigless: !!entry.announce.sigless, ...(native ? { nativeUnwrap: native } : {}) });
     if (!shape.ok) return shape;
-    if (shape.nativeOut) return { ok: false, reason: "spot: native-out orders are not spot's" };
+    if (shape.nativeOut) {
+      // plainShape admits the item shape ahead of its validator check: spot takes the bare shape only.
+      if (order.validators.length || order.invariants.length) return { ok: false, reason: "spot: validators/invariants not supported" };
+      if (!this.nativeOutOn(order.legsOut[0]!.token)) return { ok: false, reason: "spot: native-out needs a WRBTC reserve and NATIVE_UNWRAP_MODULE" };
+    } else if (order.items.length) return { ok: false, reason: "spot: items not supported" };
     if (isDeltaVerify(order)) return { ok: false, reason: "spot: delta-verify order needs a callback filler" };
     const permit = entry.fillPermit;
     if (permit && lc(permit.spender) !== lc(this.cfg.settlement)) return { ok: false, reason: "spot: the maker's permit is not for Settlement" };
@@ -118,7 +143,7 @@ export class SpotFiller {
     const tokenOut = order.legsOut[0]!.token;
     if (!this.isSpotPair(tokenIn, tokenOut)) return { ok: false, reason: "spot: not a spot pair" };
     if (permit && lc(permit.token) !== lc(tokenIn)) return { ok: false, reason: "spot: the maker's permit is not for the input token" };
-    return { ok: true, tokenIn, tokenOut, ...(permit ? { permit } : {}) };
+    return { ok: true, tokenIn, tokenOut, ...(permit ? { permit } : {}), ...(shape.nativeOut ? { nativeOut: true } : {}) };
   }
 
   /** The maker's price for `amount` of `tokenIn` in `tokenOut`: the pool output with SPOT_FEE_SHARE_BPS of its fee handed back, and the raw pool output. */
@@ -178,9 +203,12 @@ export class SpotFiller {
    * SPOT_FEE_SHARE_BPS of the pool fee handed back (`value`), cost = SPOT_CHARGE_GAS + the
    * min profit, capped by the paid token's spendable balance. `permit`: a gasless maker —
    * the relayed permit's gas (SPOT_PERMIT_GAS) is charged on top (`permitGasUnits`).
+   * `nativeOut`: an RBTC-out ticket (`tokenOut` WRBTC, the NativeUnwrapModule shape): the
+   * unwrap item's gas (SPOT_NATIVE_GAS) on top, learned under its own `+native` shape.
    */
-  async quote(tokenIn: Address, tokenOut: Address, amountIn: bigint, gasPrice: bigint, permit = false): Promise<Verdict<{ candidate: PricedCandidate }>> {
+  async quote(tokenIn: Address, tokenOut: Address, amountIn: bigint, gasPrice: bigint, permit = false, nativeOut = false): Promise<Verdict<{ candidate: PricedCandidate }>> {
     if (!this.isSpotPair(tokenIn, tokenOut)) return { ok: false, reason: "spot: not a spot pair" };
+    if (nativeOut && !this.nativeOutOn(tokenOut)) return { ok: false, reason: "spot: native-out needs a WRBTC reserve and NATIVE_UNWRAP_MODULE" };
     const p = this.cfg.policy;
     const [q, spendable] = await Promise.all([this.value(tokenIn, tokenOut, amountIn), this.spendable(tokenOut)]);
     if (q === undefined) return { ok: false, reason: "spot: no pool quote" };
@@ -193,16 +221,34 @@ export class SpotFiller {
     if (this.budget.remaining(SPOT_BUDGET_KEY, Date.now()) < usd) return { ok: false, reason: "spot: hourly spot budget exhausted" };
     const over = await this.overReserve(tokenIn, usd);
     if (over) return { ok: false, reason: over };
-    const shape = gasShape("spot", "inventory", tokenIn, tokenOut, this.cfg.settlement);
+    const shape = this.fillShape(tokenIn, tokenOut, nativeOut);
     const learned = this.gasRatios.typicalEstimate(shape);
-    const charge = learned !== undefined && learned > p.spot.chargeGas ? learned : p.spot.chargeGas;
+    const base = nativeOut ? p.spot.chargeGas + p.spot.nativeGas : p.spot.chargeGas;
+    const charge = learned !== undefined && learned > base ? learned : base;
     const permitGasUnits = permit ? this.permitUnits(tokenIn) : 0n;
     const gasUnits = this.gasRatios.priced(shape, charge) + permitGasUnits;
     const [gasOut, profitOut] = await Promise.all([this.deps.nativeToToken(gasPrice * gasUnits, tokenOut), Promise.resolve(usd === 0n ? 0n : (p.minProfitUsdt0 * dexOut) / usd)]);
     if (gasOut === undefined) return { ok: false, reason: "spot: cannot price gas" };
     const costOut = gasOut + profitOut;
     if (spendable < q.value - costOut) return { ok: false, reason: "spot: reserve too small for this ticket" };
-    return { ok: true, candidate: { strategy: "inventory", grossOut: q.value, capOut: spendable, costOut, gasUnits, ...(permitGasUnits > 0n ? { permitGasUnits } : {}), source: "inventory-spot" } };
+    return {
+      ok: true,
+      candidate: {
+        strategy: "inventory",
+        grossOut: q.value,
+        capOut: spendable,
+        costOut,
+        gasUnits,
+        ...(permitGasUnits > 0n ? { permitGasUnits } : {}),
+        source: "inventory-spot",
+        ...(nativeOut ? { native: "unwrap" as const } : {}),
+      },
+    };
+  }
+
+  /** A spot fill's gas shape; an RBTC-out fill (the unwrap item on top) learns under its own `+native` key. */
+  private fillShape(tokenIn: Address, tokenOut: Address, nativeOut: boolean): string {
+    return gasShape("spot", "inventory", tokenIn, tokenOut, this.cfg.settlement, undefined, nativeOut ? "native" : undefined);
   }
 
   /** The relayed permit's gas shape (learned from its receipts). */
@@ -222,9 +268,10 @@ export class SpotFiller {
    * Fill one spot order from the wallet (the inventory Filler calls this; it holds the busy
    * lock and the guard admission). `permit`: the order is funded only by its maker's
    * ERC-2612 permit — once the gate passes (permit gas included) the permit is RELAYED and
-   * the fill follows on a later tick, when the order reads as funded.
+   * the fill follows on a later tick, when the order reads as funded. `nativeOut`: the
+   * RBTC-out shape ({@link classify}): paid and gated like a WRBTC ticket, plus the item's gas.
    */
-  async fill(host: SpotHost, entry: BookEntry, tokenIn: Address, tokenOut: Address, permit?: Erc2612Permit): Promise<FillOutcome> {
+  async fill(host: SpotHost, entry: BookEntry, tokenIn: Address, tokenOut: Address, permit?: Erc2612Permit, nativeOut = false): Promise<FillOutcome> {
     const { cfg, chain } = this;
     const p = cfg.policy;
     const order: Order = entry.announce.order;
@@ -255,12 +302,12 @@ export class SpotFiller {
     if (over) return host.skip(orderHash, over);
 
     // 3. The all-in gate at the pre-simulation estimate: value − paid ≥ gas + rebalance share + min profit.
-    const shape = gasShape("spot", "inventory", tokenIn, tokenOut, cfg.settlement);
+    const shape = this.fillShape(tokenIn, tokenOut, nativeOut);
     const rebalanceWei = this.rebalanceShareWei(gasPrice, usd, tokenIn, tokenOut);
     const profitOut = (p.minProfitUsdt0 * value) / usd;
     const permitWei = permit ? gasPrice * this.permitUnits(tokenIn) : 0n;
     const costAt = async (gasUnits: bigint) => this.deps.nativeToToken(gasPrice * this.gasRatios.priced(shape, gasUnits) + rebalanceWei + permitWei, tokenOut);
-    const preCost = await costAt(p.spot.fillGas);
+    const preCost = await costAt(nativeOut ? p.spot.fillGas + p.spot.nativeGas : p.spot.fillGas);
     if (preCost === undefined) return host.skip(orderHash, "spot: cannot price gas");
     const edge = value - paid;
     if (edge < preCost + profitOut) {
@@ -280,7 +327,7 @@ export class SpotFiller {
     // 5. Simulate the exact calldata; the bump we priced is the on-chain floor.
     const minBumpBps = await previewBump(chain, cfg.lens, order, chain.me, gasPrice);
     const data = encodeFillUpTo({ order, sig: entry.announce.sig, fillAmount: fillable, minBumpBps });
-    const tag = `spot ${orderHash} pay ${paid} ${tokenOut} for ${received} ${tokenIn} (pool ${q.pool}, value ${value}, edge ${edge})`;
+    const tag = `spot${nativeOut ? " (RBTC out)" : ""} ${orderHash} pay ${paid} ${tokenOut} for ${received} ${tokenIn} (pool ${q.pool}, value ${value}, edge ${edge})`;
     let simPaid = paid;
     let simReceived = received;
     try {

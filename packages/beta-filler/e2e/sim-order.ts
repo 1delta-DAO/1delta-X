@@ -16,6 +16,7 @@
  *   NONCE     the order nonce (packed: word = nonce >> 8); a maker's 2nd order in the same word
  *   FUND      1 = deal TOKEN_IN to the maker first (default 1)
  *   PRICE_PCT owed output as % of the live route quote (default 50 — anvil prices gas at 1 gwei)
+ *   SIDE      sell (default) | buy — the order side (legs stay fixed, only the anchor moves)
  *   NATIVE_OUT 1 = receive raw RBTC: the WRBTC leg to NATIVE_UNWRAP (the module) + its MAKE
  *             item, pull delivery — the app's lib/order.ts `nativeOut` shape (task 28)
  *   NATIVE_BALANCE <addr> = receive raw RBTC through the `NativeBalance` view (task 30): a
@@ -152,7 +153,8 @@ const direct = mode === "direct";
 const clock = nativeOut ? withItemPolicy(withFillOnce(packTiming(0, 0, 0)), ItemPolicy.ORDERED) : withFillOnce(packTiming(0, 0, 0));
 const order: Order = {
   maker: maker.address,
-  side: OrderSide.SELL,
+  // SIDE=buy: the app's BUY shape (fixed legs, anchored on the output) — a WRBTC buy on rsk-30-wrbtc-usd0.
+  side: env("SIDE", "sell") === "buy" ? OrderSide.BUY : OrderSide.SELL,
   nonce,
   expiry: now + 3600n,
   legsIn: [{ token: tIn.address, start: amountIn, end: 0n }],
