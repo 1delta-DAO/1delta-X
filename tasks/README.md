@@ -36,6 +36,7 @@ Solver items need a solver redeploy; the lens item a lens redeploy. Settlement i
 | 18 | [Lens: the `ITakeFloor` check rejects valid multi-leg and multi-item orders](18-lens-takefloored-leg-selection.md) | contract | medium-low |
 | 19 | [Shapes checker: rule 9 can be satisfied by accident](19-shapes-rule9-gaps.md) | contract (tooling) | low |
 | 20 | [Contract docs drift (solver header, Exactly repay behaviour)](20-contract-docs-drift.md) | contract (docs) | info |
+| 32 | [Beta improvements: redemption-backed USDRIF fills (deploy `UsdrifInventorySolver` + filler `redeem` strategy + tx export), RBTC/WRBTC without extra blocks or prompts (pay and receive on every path), open gaps from earlier reviews](32-beta-improvements.md) | contract (deploy) + filler + app + reporting | high (part 1), medium–low (rest) |
 
 ## Open — backend / frontend
 

@@ -93,6 +93,21 @@ async function nord(from: Sym, to: Sym, amt: bigint): Promise<{ out: bigint; gas
   }
 }
 
+/** SwaptoX (2026-11-24): its `gas` runs ~1.5× low on Rootstock (src/swaptox.ts), so it is scaled here too. */
+async function swaptox(from: Sym, to: Sym, amt: bigint): Promise<{ out: bigint; gas: number } | null> {
+  try {
+    const u = `https://api-v2.swaptox.com/rootstock/routes?tokenIn=${T[from].a}&tokenOut=${T[to].a}&amountIn=${amt}`;
+    const key = process.env.SWAPTOX_API_KEY;
+    const j = (await (await fetch(u, { headers: key ? { "X-API-Key": key } : {}, signal: AbortSignal.timeout(15000) })).json()) as {
+      data?: { routes?: Array<{ amountOut?: string; gas?: string }> };
+    };
+    const r = j.data?.routes?.[0];
+    return r?.amountOut && r.amountOut !== "0" ? { out: BigInt(r.amountOut), gas: Math.ceil(Number(r.gas ?? 0) * 1.5) } : null;
+  } catch {
+    return null;
+  }
+}
+
 const main = async () => {
   const block = (await c.request({ method: "eth_getBlockByNumber" as never, params: ["latest", false] as never })) as { minimumGasPrice?: Hex };
   const minGas = BigInt(block.minimumGasPrice ?? "0x1699a00");
@@ -124,6 +139,7 @@ const main = async () => {
   console.log(`gas price ${gasPrice} wei · RBTC $${rbtcUsd.toFixed(0)} · RIF oracle ${formatUnits(pACtp, 18)} USDRIF · RIFP ${formatUnits(pTCac, 18)} RIF · 1k gas = $${gasUsd(1000).toFixed(4)}`);
   console.log(`USD prices (Sushi): RIF $${px("RIF").toFixed(5)} RIFP $${px("RIFP").toFixed(5)} USDRIF $${px("USDRIF").toFixed(5)}\n`);
 
+  const SIZES = (process.env.SIZES_USD ?? "10,50,100,250,500,1000,2500,5000,10000,25000").split(",").map(Number);
   const RAIL_FILL = 200_000;
   const REBAL = 450_000;
   type Row = { src: string; out: bigint; gas: number; extraUsd?: number };
@@ -132,14 +148,17 @@ const main = async () => {
   const pairs = only ? all.filter(([a, b]) => only.includes(`${a}>${b}`)) : all;
   for (const [from, to] of pairs) {
     console.log(`── ${from} → ${to}`);
-    for (const usdIn of [10, 100, 1_000, 10_000]) {
+    // The smallest size where the rail (each policy) nets more than the best swap.
+    const crossover: Record<string, number | undefined> = {};
+    for (const usdIn of SIZES) {
       const amt = parseUnits((usdIn / px(from)).toFixed(T[from].d === 6 ? 6 : 12), T[from].d);
       const rows: Row[] = [];
       const pool = await poolBest(from, to, amt);
       if (pool.out > 0n) rows.push({ src: `pool(${pool.hops}h)`, out: pool.out, gas: pool.hops > 1 ? 269_000 : 204_000 });
-      const [s, n] = await Promise.all([sushi(from, to, amt), nord(from, to, amt)]);
+      const [s, n, x] = await Promise.all([sushi(from, to, amt), nord(from, to, amt), swaptox(from, to, amt)]);
       if (s) rows.push({ src: "sushi", out: s.out, gas: 160_000 + s.gas });
       if (n) rows.push({ src: "nord", out: n.out, gas: 160_000 + n.gas });
+      if (x) rows.push({ src: "stx", out: x.out, gas: 160_000 + x.gas });
       // The rail.
       let rail: bigint | null = null;
       let exec = 0n;
@@ -180,8 +199,11 @@ const main = async () => {
       const line = scored
         .map((r) => `${r.src} ${r.net.toFixed(2)}${best > 0 && r.src.startsWith("rail") ? ` (${(((r.net - best) / usdIn) * 100).toFixed(2)}%)` : ""}`)
         .join(" | ");
-      console.log(`  $${usdIn}: ${line}`);
+      const bestSwap = scored.filter((r) => !r.src.startsWith("rail")).sort((a, b) => b.net - a.net)[0];
+      for (const r of scored.filter((r) => r.src.startsWith("rail"))) if (r.net > best && crossover[r.src] === undefined) crossover[r.src] = usdIn;
+      console.log(`  $${usdIn}: ${line}   [best swap: ${bestSwap?.src ?? "—"}]`);
     }
+    console.log(`  → rail beats every swap from: ${Object.entries(crossover).map(([k, v]) => `${k} $${v}`).join(", ") || "never (in this ladder)"}`);
   }
 };
 
