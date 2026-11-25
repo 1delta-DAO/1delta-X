@@ -1,6 +1,8 @@
 import { DEFAULT_ADMISSION, type AdmissionPolicy, type OrderbookConfig } from "@1delta-x/orderbook/pure";
 import { isAddress, zeroAddress, type Address } from "viem";
 
+import { BETA_CAP_USD_DEFAULT } from "./betaCap";
+
 /**
  * The worker's bindings. Every knob is a `[vars]` string (see `wrangler.toml`);
  * `BINDING_KEY` and `RPC_URL_SECRET` are secrets (`wrangler secret put …`).
@@ -71,6 +73,12 @@ export interface Env {
   RAFFLE_ID?: string;
   /** Secret: `authorization: Bearer …` for the `/raffle/admin/*` routes (the operator console). */
   RAFFLE_ADMIN_TOKEN?: string;
+  /**
+   * The pre-audit per-order and per-wallet-open cap, USD (src/betaCap.ts); `0` = off.
+   * Unset = the code default for the chain ({@link BETA_CAP_USD_DEFAULT}: $1,000 on
+   * Rootstock). Deliberately NOT in wrangler.toml: the default is the policy.
+   */
+  BETA_CAP_USD?: string;
 }
 
 export interface WorkerConfig {
@@ -131,6 +139,8 @@ export interface WorkerConfig {
   verifier: { maxRecheckCalls: number; maxSweepMs: number };
   /** The feedback forms' key (`RAFFLE_ID`), or absent: no form. */
   raffleId?: string;
+  /** Pre-audit cap per order and per wallet's open orders, USD; 0 = off (`BETA_CAP_USD`, src/betaCap.ts). */
+  betaCapUsd: number;
 }
 
 /** Re-check cadence when the RPC serves no `eth_getLogs` (see {@link WorkerConfig.revalidateNoLogsSeconds}). */
@@ -278,5 +288,6 @@ export function loadConfig(env: Env): WorkerConfig {
     // retry) a dead RPC costs one sweep about a minute, not (chunks + 64) × 16 s.
     verifier: { maxRecheckCalls: 16, maxSweepMs: 60_000 },
     ...(raffleId ? { raffleId } : {}),
+    betaCapUsd: num(env.BETA_CAP_USD, BETA_CAP_USD_DEFAULT[chainId] ?? 0, "BETA_CAP_USD"),
   };
 }

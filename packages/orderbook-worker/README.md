@@ -280,6 +280,7 @@ bucket); the Node CLI (`packages/beta-filler`) reads the `workers.dev` URL or `/
 | `OCO_MODULES` | — | comma-separated OcoGroupModule addresses |
 | `ALLOWED_TOKENS` | USDRIF, USDT0, WRBTC, WETH | leg-token allowlist (empty = any): the app's three Rootstock markets. Before 2026-10-05 the default was only USDRIF/USDT0, which refused every WRBTC/USDT0 and WETH/WRBTC (route-market) order with a 422 |
 | `MAX_ORDERS` / `MAX_ORDERS_PER_MAKER` | `1000` / `100` | 1000 = the filler worker's intake window (`INTAKE_MAX_PAGES` 2 × `INTAKE_PAGE_SIZE` 500): every order held is one the filler sees. Raise both together |
+| `BETA_CAP_USD` | `1000` on chain 30 (code default, not in wrangler.toml), else `0` | the pre-audit cap (src/betaCap.ts), the app's `lib/betaCap.ts` rule enforced on `POST /orders`: no order worth more, and a maker's OPEN orders (unfilled rest, soft-cancelled ones until expiry) plus the new one not either; 422 when over. Value = the input at its most (stables $1, others Sushi's price API, cached 5 min, stale ≤ 1 h), else the output; an order it cannot price is admitted. `0` = off |
 | `MAX_CURVE_POINTS` / `MAX_ORDER_JSON_BYTES` | `32` / `32768` | |
 | `MIN_TTL_SECONDS` / `MAX_TTL_SECONDS` | `120` / `7776000` | 120 s ≥ 4 Rootstock blocks; the filler skips anything expiring within 90 s |
 | `REQUIRE_DELTA_VERIFY` | `false` | keep `false` for the EOA beta filler (pull orders) |

@@ -2,6 +2,7 @@ import { DurableObject } from "cloudflare:workers";
 import { CancelVerifier, Verifier } from "@1delta-x/orderbook/pure";
 import { createPublicClient, defineChain, fallback, http, type PublicClient } from "viem";
 
+import { fetchSushiPrices } from "./betaCap";
 import { viemChainReader } from "./chain";
 import { loadConfig, RPC_TIMEOUT_MS, type Env, type WorkerConfig } from "./config";
 import { json, OrderBookCore, type CoreDeps } from "./core";
@@ -76,6 +77,8 @@ export const defaultDeps: DepsFactory = (cfg) => {
         return false;
       }
     },
+    // The pre-audit cap's USD prices (src/betaCap.ts): the app's source, cached in the core.
+    usdPrices: () => fetchSushiPrices(cfg.chain.chainId),
     now: () => Math.floor(Date.now() / 1000),
     nowMs: () => Date.now(),
   };

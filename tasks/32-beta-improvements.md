@@ -207,7 +207,7 @@ Each item stands alone; check that it is still open before starting it.
      bound what can be approved per order and per wallet.
    Optional follow-up: offer a revoke of leftover allowances once the order behind them
    has expired or filled, as one batched prompt (Part 2).
-2. [ ] **Per-wallet open-order cap is enforced only in the app** (beta caps, 2026-10-22).
+2. [x] **Per-wallet open-order cap is enforced only in the app** (beta caps, 2026-10-22).
    An order posted straight to the orderbook skips `lib/betaCap.ts`. Enforce the $1k
    per-order and per-wallet-open cap in `packages/orderbook-worker` on announce, from the
    orders it already holds.

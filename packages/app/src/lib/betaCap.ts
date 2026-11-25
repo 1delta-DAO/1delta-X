@@ -11,7 +11,9 @@ import type { RestingOrder } from "./types";
  *  • the TOTAL filled before the audit is enforced by the filler (beta-filler totalCap.ts,
  *    {@link BETA_TOTAL_FILL_CAP_USD}): it stops quoting and filling once reached.
  *
- * The per-order and per-wallet caps are enforced in the UI only.
+ * The per-order and per-wallet caps are enforced here (the UI) AND by the orderbook on every
+ * POST /orders (packages/orderbook-worker/src/betaCap.ts, same rule), so an order posted
+ * straight to the book cannot skip them.
  */
 export const BETA_CAP_USD: Record<number, number> = { 30: 1_000 };
 export const BETA_TOTAL_FILL_CAP_USD: Record<number, number> = { 30: 25_000 };
