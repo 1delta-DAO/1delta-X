@@ -7,13 +7,14 @@
  */
 import { DELTA_VERIFY_OUTPUTS_BIT, ItemOp, ItemPolicy, forLegPreFund, nativeBalanceMisuse, type Deployment } from "@1delta-x/sdk";
 import { decodeAbiParameters, getAddress, zeroAddress, type Address } from "viem";
+import { readFileSync } from "node:fs";
 import { describe, expect, it } from "vitest";
 
 import { rowResolver } from "../src/backend/restore";
-import { nativeOutFor, parseDeployments } from "../src/config/deploymentConfig";
+import { nativeOutFor, parseDeployments, quotedNativeUnwrap, ROOTSTOCK_NATIVE_UNWRAP } from "../src/config/deploymentConfig";
 import { rowSymbols } from "../src/config/markets";
 import { buildOrder, nativeOutItem } from "../src/lib/order";
-import { parseQuote } from "../src/lib/quote";
+import { NATIVE_NO_API_ROUTES, parseQuote } from "../src/lib/quote";
 
 const MAKER = getAddress("0x00000000000000000000000000000000000000aa");
 const MODULE = getAddress("0xB6107a1DEa7Ae04129aBc27ce607249049f3C735");
@@ -155,5 +156,55 @@ describe("book rows: a NativeBalance order shows as RBTC", () => {
     expect(rowSymbols("rsk-30-wrbtc-usd0", true)).toEqual({ base: "RBTC", quote: "USD₮0" });
     expect(rowSymbols("rsk-30-wrbtc-usd0", false)).toEqual({ base: "WRBTC", quote: "USD₮0" });
     expect(rowSymbols("rsk-30-rif-wrbtc", true)).toEqual({ base: "RIF", quote: "RBTC" });
+  });
+});
+
+describe("RBTC out on every path (task 32 Part 2): the quote names the shape, the app signs it", () => {
+  const raw = (extra: Record<string, unknown>) =>
+    JSON.stringify({ 30: { settlement: "0xe6EDbb5c49Fb4CFb313476e3B78E274D3584ddf5", permit3: "0xabaefb5ae495Dcbce40d1e057346f31A500668a8", solver: SOLVER, ...extra } });
+  const now = 1_800_000_000;
+  const json = {
+    quoteId: "q_3", chainId: 30, tokenIn: USD0.address, tokenOut: WRBTC.address, amountIn: "20000000", amountOut: "190000000000000",
+    grossOut: "200000000000000", gasUnits: "162800", gasCostOut: "1", gasChargeOut: "2", gasMarginBps: "1000", issuedAt: now * 1000,
+    validUntil: now + 30, strategy: "inventory", delivery: "pull", nativeOut: true, nativeShape: "unwrap", route: { source: "inventory-spot" }, live: true,
+  };
+  const req = { chainId: 30, tokenIn: USD0.address, tokenOut: WRBTC.address, amountIn: 20_000_000n, delivery: "auto" as const, nativeOut: true };
+
+  it("the module the app signs on an `unwrap` quote: the configured one, else the Rootstock module for the beta Settlement only", () => {
+    expect(quotedNativeUnwrap(parseDeployments(raw({ nativeBalance: NB }))[30]!)).toBe(MODULE);
+    expect(ROOTSTOCK_NATIVE_UNWRAP.module).toBe(MODULE);
+    const other = parseDeployments(JSON.stringify({ 30: { settlement: "0x0000000000000000000000000000000000000001", permit3: "0xabaefb5ae495Dcbce40d1e057346f31A500668a8", solver: SOLVER } }))[30]!;
+    expect(quotedNativeUnwrap(other)).toBeUndefined(); // the module is bound to the beta Settlement
+    const own = getAddress("0x00000000000000000000000000000000000000d1");
+    expect(quotedNativeUnwrap(parseDeployments(raw({ nativeUnwrap: own }))[30]!)).toBe(own);
+    expect(quotedNativeUnwrap(null)).toBeUndefined();
+    // The code default never becomes a market's DEFAULT shape: only a quote that priced it.
+    expect(nativeOutFor(parseDeployments(raw({ nativeBalance: NB, marketSolvers: { "rsk-30-usdrif-usd0": "pull" } }))[30]!, "rsk-30-usdrif-usd0")).toBeUndefined();
+  });
+
+  it("an `auto` RBTC quote names its shape; the shape must match its delivery; an older filler's is implied", () => {
+    expect(parseQuote(json, req, now)).toMatchObject({ delivery: "pull", nativeOut: true, nativeShape: "unwrap" });
+    expect(parseQuote({ ...json, delivery: "direct", nativeShape: "balance", strategy: "route" }, req, now)).toMatchObject({ delivery: "direct", nativeShape: "balance" });
+    expect(() => parseQuote({ ...json, nativeShape: "balance" }, req, now)).toThrow(/native shape/);
+    const { nativeShape: _s, ...old } = json;
+    expect(parseQuote(old, req, now).nativeShape).toBe("unwrap");
+    expect(parseQuote({ ...old, delivery: "direct" }, req, now).nativeShape).toBe("balance");
+    // The pools-only note survives only for a native quote, and only its one known value.
+    expect(parseQuote({ ...json, nativeNote: NATIVE_NO_API_ROUTES }, req, now).nativeNote).toBe(NATIVE_NO_API_ROUTES);
+    expect(parseQuote({ ...json, nativeNote: "<b>hi</b>" }, req, now).nativeNote).toBeUndefined();
+  });
+
+  it("the signed orders: `unwrap` = the module item on PULL (no solver, no window), `balance` = the view DIRECT to the solver", () => {
+    const unwrap = buildOrder({ ...base, side: "buy", nativeOut: { module: MODULE } }).order;
+    expect([unwrap.exclusiveFiller, (unwrap.timing >> BigInt(DELTA_VERIFY_OUTPUTS_BIT)) & 1n, unwrap.items.length, unwrap.legsOut[0]!.recipient]).toEqual([zeroAddress, 0n, 1, MODULE]);
+    const balance = buildOrder({ ...base, side: "buy", solver: SOLVER, nativeOut: { nativeBalance: NB } }).order;
+    expect([balance.exclusiveFiller, (balance.timing >> BigInt(DELTA_VERIFY_OUTPUTS_BIT)) & 1n, balance.items.length, balance.legsOut[0]!.token]).toEqual([SOLVER, 1n, 0, NB]);
+  });
+
+  it("App wiring: both shapes signable → the request is `auto`; an `unwrap` quote signs the module", () => {
+    const app = readFileSync(new URL("../src/App.tsx", import.meta.url), "utf8");
+    expect(app).toMatch(/nativeOutDirect && unwrapModule\s*\?\s*\("auto" as const\)/);
+    expect(app).toContain('if (quoted && nativeOutActive && fresh?.nativeShape === "unwrap") {');
+    expect(app).toContain("nativeOut = { module: unwrapModule };");
   });
 });

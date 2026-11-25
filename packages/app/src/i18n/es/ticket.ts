@@ -218,6 +218,8 @@ export const ticket: Record<string, string> = {
   "the wrap, approval and grant above are the only transactions you send":
     "el envoltorio, la aprobación y la autorización de arriba son las únicas transacciones que envías",
   "the approval and grant above are the only transactions you send": "la aprobación y la autorización de arriba son las únicas transacciones que envías",
+  "your wallet then asks for the order signature while they confirm; the order is posted when they land":
+    "después tu billetera pide la firma de la orden mientras se confirman; la orden se publica cuando se incluyen",
   "no Settlement deployed on {chain}: signatures are real but <b>not fillable</b>":
     "no hay Settlement desplegado en {chain}: las firmas son reales pero <b>no ejecutables</b>",
   "Order signed · posted to the orderbook": "Orden firmada · publicada en el libro de órdenes",

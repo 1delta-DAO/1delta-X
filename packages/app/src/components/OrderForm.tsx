@@ -176,6 +176,14 @@ interface OrderFormProps {
   usdOf?: (symbol: string) => number | undefined;
   onConnect: () => void;
   onSign: () => void;
+  /**
+   * Fund, then sign while the funding mines (App `fundAndSign`, task 32): the funding button
+   * runs it whenever the ticket could otherwise be signed, so the maker's part ends with the
+   * signature. Undefined (a signed order is held for its funding): the button only funds.
+   */
+  onFundAndSign?: () => void;
+  /** Why the RBTC price is the pools' (the API routes deliver WRBTC only), or null. */
+  nativeNote?: string | null;
 }
 
 const MODES = [
@@ -347,6 +355,8 @@ export function OrderForm(props: OrderFormProps) {
     fillGasUsd,
     onConnect,
     onSign,
+    onFundAndSign,
+    nativeNote,
   } = props;
 
   const { amount, payToken, recvToken, mode, side, market, payBalance } = ticket;
@@ -532,6 +542,8 @@ export function OrderForm(props: OrderFormProps) {
   });
   const overCap = !!betaCap?.over;
   const canSign = !sb.disabled && !needsApproval && !tooSmall && !overCap;
+  // The funding button goes on to the signature when nothing but the funding stands in the way.
+  const fundThenSign = !!onFundAndSign && !sb.disabled && !tooSmall && !overCap;
 
   return (
     <div className="box ticketbox">
@@ -681,6 +693,7 @@ export function OrderForm(props: OrderFormProps) {
               label={t("Token you receive")}
             />
           </div>
+          {nativeNote && nativeOut?.on && <span className="capnote dim">{nativeNote}</span>}
           <div className="usdline">
             {recvUsd !== undefined && !awaitingQuote ? (
               <>
@@ -1069,7 +1082,7 @@ export function OrderForm(props: OrderFormProps) {
                       !!tooSmall ||
                       overCap
                     }
-                    onClick={allowance.approve}
+                    onClick={fundThenSign ? onFundAndSign : allowance.approve}
                   >
                     {allowance.mismatch
                       ? t("Deployment mismatch: approvals disabled")
@@ -1159,6 +1172,12 @@ export function OrderForm(props: OrderFormProps) {
                 {allowance.wrap
                   ? t("the wrap, approval and grant above are the only transactions you send")
                   : t("the approval and grant above are the only transactions you send")}
+                {fundThenSign && (
+                  <>
+                    <br />
+                    {t("your wallet then asks for the order signature while they confirm; the order is posted when they land")}
+                  </>
+                )}
               </>
             )}
           </div>

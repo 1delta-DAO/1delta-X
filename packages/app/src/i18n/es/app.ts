@@ -26,6 +26,12 @@ export const app: Record<string, string> = {
 
   // signing and receipts
   "wallet not connected": "billetera no conectada",
+  "quote: priced RBTC through the unwrap module, which this deployment does not name":
+    "cotización: valoró RBTC mediante el módulo de desenvolver, que este despliegue no indica",
+  "The funding did not complete, so the signed order was not posted. Sign it again":
+    "La financiación no se completó, así que la orden firmada no se publicó. Fírmala de nuevo",
+  "RBTC is priced on the pools: the API routes deliver WRBTC only":
+    "RBTC se valora en los pools: las rutas de API solo entregan WRBTC",
   " · domain not deployed": " · dominio no desplegado",
   "{amount} {token} in {slices} slices, {every} min apart": "{amount} {token} en {slices} tramos, cada {every} min",
   "slice 1 signed at {price} {pair}; sign each later slice from Open orders when it comes due":

@@ -16,6 +16,9 @@ export const orders: Record<string, string> = {
   "partial fill": "ejecución parcial",
   "Signing… confirm in your wallet": "Firmando… confirma en tu billetera",
   "Posting to the orderbook…": "Publicando en el libro de órdenes…",
+  "Signed · funding confirms, then the order is posted…": "Firmada · se confirma la financiación y luego se publica la orden…",
+  "Signed · not posted yet: finish the funding step above and it posts":
+    "Firmada · aún sin publicar: completa el paso de financiación de arriba y se publica",
   "Signed · in the simulated book (nothing broadcast)": "Firmada · en el libro simulado (no se transmitió nada)",
   "Posted to the orderbook · waiting for a filler": "Publicada en el libro de órdenes · esperando a un filler",
   "Fill submitted": "Ejecución enviada",

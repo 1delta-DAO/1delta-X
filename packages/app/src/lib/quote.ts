@@ -109,8 +109,9 @@ export interface QuoteRequest {
   funding?: "permit";
   /**
    * The maker receives the raw native coin (lib/order.ts `nativeOut`): `tokenOut` stays the
-   * wrapped coin the route ends in. With a NativeBalance view the request is DIRECT (the
-   * filler answers direct, + its unwrap-and-send gas); the module shape asked pull.
+   * wrapped coin every path pays out. `direct` asks for the NativeBalance shape (the pool
+   * routes), `pull` the NativeUnwrapModule shape (the filler's WRBTC reserve), `auto` both:
+   * the answer's `nativeShape` names the one to sign (task 32).
    */
   nativeOut?: boolean;
 }
@@ -140,11 +141,26 @@ export interface FillerQuote {
   delivery: "direct" | "pull";
   /** Priced for a native-out order (the filler echoes it). */
   nativeOut: boolean;
+  /**
+   * The RBTC order shape the quote priced (task 32), for a native-out quote only:
+   * `balance` = the NativeBalance view, DIRECT to the solver (the pool routes); `unwrap` =
+   * the NativeUnwrapModule item, PULL (the filler's WRBTC reserve). A filler that predates
+   * the field implies it from the delivery (direct = balance, pull = unwrap).
+   */
+  nativeShape?: "balance" | "unwrap";
+  /**
+   * {@link NATIVE_NO_API_ROUTES}: a large RBTC ticket was priced on the pools alone, because
+   * the API routes (pull orders through the solver) cannot deliver RBTC in the fill.
+   */
+  nativeNote?: string;
   /** False while the filler runs dry (it quotes but does not fill). */
   live: boolean;
   /** A pool route's hops (tokens in swap order, fee tiers, venues `oku` / `sushi-v3`); absent for an API route. */
   path?: { tokens: Address[]; fees: number[]; venues: string[] };
 }
+
+/** The filler's `nativeNote` for a large RBTC quote priced without the API routes (beta-filler quote.ts). */
+export const NATIVE_NO_API_ROUTES = "api-routes-wrbtc-only";
 
 export class QuoteError extends Error {
   constructor(
@@ -195,6 +211,10 @@ export function parseQuote(
     source: typeof (o.route as { source?: unknown } | undefined)?.source === "string" ? String((o.route as { source: string }).source).slice(0, 20) : "?",
     delivery: o.delivery === "direct" ? "direct" : "pull",
     nativeOut: o.nativeOut === true,
+    ...(o.nativeOut === true
+      ? { nativeShape: o.nativeShape === "balance" || o.nativeShape === "unwrap" ? o.nativeShape : o.delivery === "direct" ? ("balance" as const) : ("unwrap" as const) }
+      : {}),
+    ...(o.nativeOut === true && o.nativeNote === NATIVE_NO_API_ROUTES ? { nativeNote: NATIVE_NO_API_ROUTES } : {}),
     live: o.live !== false,
     ...(parsePath((o.route as { path?: unknown } | undefined)?.path) ?? {}),
   };
@@ -205,6 +225,8 @@ export function parseQuote(
   if (req.delivery && req.delivery !== "auto" && q.delivery !== req.delivery) throw new QuoteError(0, "quote: wrong delivery");
   // A native-out order costs the unwrap's gas: only a quote priced for it is its price.
   if (!!req.nativeOut !== q.nativeOut) throw new QuoteError(0, "quote: not priced for the native-out shape");
+  // The shape is the delivery: the view is delta-verified (direct), the unwrap item is pulled.
+  if (q.nativeShape && (q.nativeShape === "balance") !== (q.delivery === "direct")) throw new QuoteError(0, "quote: native shape does not match its delivery");
   if (q.amountOut === 0n || q.amountOut > q.grossOut) throw new QuoteError(0, "quote: bad amountOut");
   if (q.permitChargeOut > q.gasChargeOut) throw new QuoteError(0, "quote: bad permitChargeOut");
   if (!Number.isFinite(q.validUntil) || q.validUntil < nowS) throw new QuoteError(0, "quote: expired");

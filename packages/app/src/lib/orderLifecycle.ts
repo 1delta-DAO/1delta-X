@@ -184,6 +184,10 @@ export function fillStatusLabel(f: Pick<Fill, "status" | "filledPct" | "size">):
  */
 export type OrderPhase =
   | { kind: "signing" }
+  /** Signed while its funding transactions mine (task 32): posted when the last receipt lands. */
+  | { kind: "funding" }
+  /** Signed, but the funding did not complete (a rejected or failed step): posted once it does. */
+  | { kind: "held" }
   | { kind: "posting" }
   | { kind: "posted"; simulated: boolean }
   | { kind: "fill-pending"; tx: string }
@@ -232,6 +236,10 @@ export function phaseLine(p: OrderPhase): PhaseLine {
   switch (p.kind) {
     case "signing":
       return { text: t("Signing… confirm in your wallet"), tone: "busy" };
+    case "funding":
+      return { text: t("Signed · funding confirms, then the order is posted…"), tone: "busy" };
+    case "held":
+      return { text: t("Signed · not posted yet: finish the funding step above and it posts"), tone: "warn" };
     case "posting":
       return { text: t("Posting to the orderbook…"), tone: "busy" };
     case "posted":

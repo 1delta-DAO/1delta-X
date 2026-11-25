@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useReducer, useState } from "react";
-import { createPublicClient, createWalletClient, custom, erc20Abi, type Address } from "viem";
+import { createPublicClient, createWalletClient, custom, decodeFunctionData, erc20Abi, type Address, type Hex } from "viem";
 
 import { chainById } from "../config/chains";
-import { t } from "../i18n";
 import { readClientFor } from "./readClient";
 import { DeploymentMismatchError, readFundingState, userTxGas, verifyDeployment, type Reader } from "../lib/chain";
 import { fundingCalls, planFunding, revokeCalls, type Call, type FundingState, type WrapSource } from "../lib/funding";
-import { IDLE, inFlight, isRejection, runTx, txReducer, type TxState } from "../lib/txFlow";
+import { fundingSubmitter, PartialBroadcastError, runFundingFlow, type WalletRequest } from "../lib/fundingFlow";
+import { IDLE, inFlight, isRejection, txReducer, type TxState } from "../lib/txFlow";
 import type { EIP1193Provider } from "./eip6963";
 
 export interface AllowanceArgs {
@@ -41,18 +41,24 @@ export interface AllowanceState {
   tx: TxState;
   /**
    * Send whatever `planFunding` says is missing for an order of `amount` wei
-   * living `ttlSeconds`: the exact ERC-20 approval to Permit3 and the exact,
-   * expiring Permit3 book grant to Settlement (A-IMMUT-1).
+   * living `ttlSeconds` (the wrap, the exact approval; for a strict-mode maker the exact
+   * ERC-20 approval to Permit3 and the expiring Permit3 grant, A-IMMUT-1), all broadcast
+   * before any receipt is awaited (lib/fundingFlow.ts). Resolves `true` once nothing is
+   * missing; `false` when a prompt was rejected or something failed (`error` / `tx` say what).
    */
-  fund: (amount: bigint, ttlSeconds: number) => Promise<void>;
+  fund: (amount: bigint, ttlSeconds: number, opts?: FundOptions) => Promise<boolean>;
   /** Clear both legs — the "no standing allowance" promise, kept by an action rather than a claim. */
   revoke: () => Promise<void>;
   refresh: () => void;
 }
 
-/** Re-reads after a wrap before its balance counts as short: ~30 s, about one Rootstock block. */
-const WRAP_SETTLE_RETRIES = 10;
-const WRAP_SETTLE_DELAY_MS = 3_000;
+export interface FundOptions {
+  /**
+   * Runs once every funding call is broadcast, while they mine (App: the order signature),
+   * and is awaited before anything is re-prompted. Must not throw.
+   */
+  onBroadcast?: () => Promise<void>;
+}
 
 function message(e: unknown): string {
   if (typeof e === "object" && e && "message" in e) {
@@ -112,26 +118,19 @@ export function useAllowance(args: AllowanceArgs): AllowanceState {
   const onBalancesChanged = args.onBalancesChanged;
 
   /**
-   * Run `build` against fresh chain state, then send the calls it returns, one
-   * receipt at a time. `build` may itself send calls first (`ctx.exec`) and
-   * re-read the state afterwards — the wrap does, so the approve and grant are
-   * planned against the balance the wrap left, not the one before it.
+   * Run a funding flow (lib/fundingFlow.ts `runFundingFlow`) against fresh chain state:
+   * `plan` re-reads and plans what is missing, every call it returns is BROADCAST before any
+   * receipt is awaited (one `wallet_sendCalls` prompt where the wallet supports EIP-5792),
+   * one wait, one re-plan. Resolves `true` when nothing is missing at the end.
    */
   const send = useCallback(
     async (
-      build: (ctx: {
-        state: FundingState;
-        reader: Reader;
-        exec: (call: Call) => Promise<void>;
-        reread: () => Promise<FundingState>;
-        nativeBalance: () => Promise<bigint>;
-        /** How many transactions the whole flow sends (for "step k of n"). */
-        setTotal: (n: number) => void;
-      }) => Promise<Call[]> | Call[],
-    ) => {
-      if (!provider || !owner || !token || !permit3 || !settlement) return;
+      plan: (ctx: { reader: Reader; reread: () => Promise<FundingState>; nativeBalance: () => Promise<bigint> }) => Promise<Call[]>,
+      opts: { onBroadcast?: () => Promise<void>; wrapped?: boolean } = {},
+    ): Promise<boolean> => {
+      if (!provider || !owner || !token || !permit3 || !settlement) return false;
       const config = chainById(chainId);
-      if (!config) return;
+      if (!config) return false;
 
       setBusy(true);
       setError(null);
@@ -140,119 +139,136 @@ export function useAllowance(args: AllowanceArgs): AllowanceState {
       const reader = publicClient as unknown as Reader;
       // Failures the status line already shows (tx state) are not repeated as `error`.
       const shown = new Set<unknown>();
-      const run: typeof runTx = (d, m, i) =>
-        runTx(d, m, i).catch((e: unknown) => {
-          shown.add(e);
-          throw e;
-        });
-
+      const show = (e: unknown) => {
+        shown.add(e);
+        if (e instanceof PartialBroadcastError) shown.add(e.cause);
+        return e;
+      };
       try {
-        // Re-verified and re-read at click time: the plan is built from what
-        // the chain says NOW, not from a render that may be a block old.
+        // Re-verified and re-read at click time: the plan is built from what the chain
+        // says NOW, not from a render that may be a block old.
         await verifyDeployment(reader, { settlement, permit3 });
-        const reread = () => readFundingState(reader, { token, owner, permit3, settlement });
-        let state = await reread();
-        let step = 0;
-        let total = 1;
+        let state: FundingState | undefined;
+        const reread = async () => (state = await readFundingState(reader, { token, owner, permit3, settlement }));
+        const ctx = { reader, reread, nativeBalance: () => publicClient.getBalance({ address: owner }) };
         const io = {
-          wait: (hash: `0x${string}`) => publicClient.waitForTransactionReceipt({ hash }),
+          send: async (call: Call): Promise<Hex> => {
+            const txReq = async () => ({
+              to: call.to,
+              data: call.data,
+              chain: config.chain,
+              account: owner,
+              ...(call.value ? { value: call.value } : {}),
+              ...(await userTxGas(publicClient, config.chain.id)),
+            });
+            try {
+              return await wallet.sendTransaction(await txReq());
+            } catch (e) {
+              // Some ERC-20s refuse to move a non-zero allowance straight to another
+              // non-zero value: reset that spender to zero (and let it mine: the approve's
+              // gas estimate reads the chain), then retry. Never a wrap (`value`), never a
+              // prompt the user rejected.
+              const spender = call.value ? null : standingSpender(call, token, settlement, state);
+              if (!spender || isRejection(e)) throw e;
+              const reset = await wallet.writeContract({
+                address: token,
+                abi: erc20Abi,
+                functionName: "approve",
+                args: [spender, 0n],
+                ...(await userTxGas(publicClient, config.chain.id)),
+              });
+              await publicClient.waitForTransactionReceipt({ hash: reset });
+              return await wallet.sendTransaction(await txReq());
+            }
+          },
+          wait: (hash: Hex) => publicClient.waitForTransactionReceipt({ hash }),
           blockNumber: () => publicClient.getBlockNumber(),
         };
-        const exec = async (call: Call) => {
-          const txReq = { to: call.to, data: call.data, chain: config.chain, account: owner, ...(call.value ? { value: call.value } : {}), ...(await userTxGas(publicClient, config.chain.id)) };
-          step += 1;
-          if (step > total) total = step;
-          const meta = { label: call.label ?? t("Transaction"), step, of: total };
-          try {
-            await run(dispatchTx, meta, { ...io, send: () => wallet.sendTransaction(txReq) });
-          } catch (e) {
-            // Some ERC-20s refuse to move a non-zero allowance straight to
-            // another non-zero value; reset to zero and retry, ERC-20 leg only
-            // (a wrap is a payable call to the same token: never retried; a
-            // prompt the user rejected is not retried either).
-            if (call.to !== token || call.value || state.erc20Allowance === 0n || isRejection(e)) throw e;
-            total += 1;
-            await run(dispatchTx, { label: t("Reset the approval to 0"), step, of: total }, {
-              ...io,
-              send: async () =>
-                wallet.writeContract({
-                  address: token,
-                  abi: erc20Abi,
-                  functionName: "approve",
-                  args: [permit3, 0n],
-                  ...(await userTxGas(publicClient, config.chain.id)),
-                }),
-            });
-            step += 1;
-            await run(dispatchTx, { ...meta, step, of: total }, { ...io, send: () => wallet.sendTransaction(txReq) });
-          }
-        };
-        const calls = await build({
-          state,
-          reader,
-          exec,
-          reread: async () => (state = await reread()),
-          nativeBalance: () => publicClient.getBalance({ address: owner }),
-          setTotal: (n) => {
-            total = Math.max(n, step);
-          },
+        // EIP-5792 where the wallet takes it (one prompt for a multi-call plan), else back to back.
+        const submit = fundingSubmitter(dispatchTx, {
+          io,
+          request: provider.request.bind(provider) as WalletRequest,
+          from: owner,
+          chainId,
+          onShown: show,
         });
-        total = Math.max(total, step + calls.length);
-        for (const call of calls) await exec(call);
+        await runFundingFlow({
+          plan: () => plan(ctx),
+          submit: async (calls, first, of) => {
+            const b = await submit(calls, first, of);
+            return {
+              via: b.via,
+              wait: () =>
+                b.wait().then(() => {
+                  if (opts.wrapped && calls.some((c) => c.value)) onBalancesChanged?.();
+                }),
+            };
+          },
+          ...(opts.onBroadcast ? { onBroadcast: opts.onBroadcast } : {}),
+          nativeSymbol: wrapping?.nativeSymbol ?? null,
+        });
+        return true;
       } catch (e) {
-        // A declined prompt is an ordinary outcome: report it and leave the
-        // reading at whatever the chain actually says.
+        // A declined prompt is an ordinary outcome: report it and leave the reading at
+        // whatever the chain actually says.
         if (!shown.has(e)) setError(message(e));
+        return false;
       } finally {
         refresh();
         setBusy(false);
       }
     },
-    [provider, owner, token, permit3, settlement, chainId, refresh],
+    [provider, owner, token, permit3, settlement, chainId, refresh, onBalancesChanged, wrapping?.nativeSymbol],
   );
 
   const nativeSymbol = wrapping?.nativeSymbol ?? null;
   const fund = useCallback(
-    (amount: bigint, ttlSeconds: number) =>
-      send(async ({ state, reader, exec, reread, nativeBalance: readNative, setTotal }) => {
-        const targets = { token: token!, permit3: permit3!, settlement: settlement! };
-        // The wallet's balances at click time: a wrap is sized from what the chain
-        // says now, never from a render that may be a block old.
-        const wrapSource = async (): Promise<WrapSource | undefined> => {
-          if (nativeSymbol === null) return undefined;
-          const [tokenBalance, nativeBalance] = await Promise.all([
-            reader.readContract({ address: token!, abi: erc20Abi, functionName: "balanceOf", args: [owner!] }) as Promise<bigint>,
-            readNative(),
+    (amount: bigint, ttlSeconds: number, opts?: FundOptions) =>
+      send(
+        async ({ reader, reread, nativeBalance: readNative }) => {
+          const targets = { token: token!, permit3: permit3!, settlement: settlement! };
+          // The wallet's balances NOW: a wrap is sized from what the chain says, never from a
+          // render that may be a block old.
+          const [state, wrap] = await Promise.all([
+            reread(),
+            nativeSymbol === null
+              ? Promise.resolve(undefined)
+              : Promise.all([
+                  reader.readContract({ address: token!, abi: erc20Abi, functionName: "balanceOf", args: [owner!] }) as Promise<bigint>,
+                  readNative(),
+                ]).then(([tokenBalance, nativeBalance]): WrapSource => ({ tokenBalance, nativeBalance, nativeSymbol })),
           ]);
-          return { tokenBalance, nativeBalance, nativeSymbol };
-        };
-        let plan = planFunding(state, amount, ttlSeconds, Math.floor(Date.now() / 1000), await wrapSource());
-        if (plan.blocked) throw new Error(plan.blocked);
-        setTotal(plan.steps.length);
-        if (plan.steps[0]?.kind === "wrap") {
-          await exec(fundingCalls([plan.steps[0]], targets)[0]!);
-          onBalancesChanged?.();
-          // Re-read both the funding legs and the balances: the approve and grant
-          // are planned against what the wrap actually left. The wallet's RPC can
-          // answer from a node a block or two behind the receipt, so a read that
-          // still shows the pre-wrap balance is retried before it counts as short.
-          for (let attempt = 0; ; attempt++) {
-            const after = await reread();
-            plan = planFunding(after, amount, ttlSeconds, Math.floor(Date.now() / 1000), await wrapSource());
-            if (!plan.steps.some((s) => s.kind === "wrap")) break;
-            if (attempt >= WRAP_SETTLE_RETRIES) throw new Error(t("{symbol} wrapped, but the balance is still short. Try again", { symbol: nativeSymbol ?? "" }));
-            await new Promise((r) => setTimeout(r, WRAP_SETTLE_DELAY_MS));
-          }
-        }
-        return fundingCalls(plan.steps, targets);
-      }),
-    [send, token, permit3, settlement, owner, nativeSymbol, onBalancesChanged],
+          const plan = planFunding(state, amount, ttlSeconds, Math.floor(Date.now() / 1000), wrap);
+          if (plan.blocked) throw new Error(plan.blocked);
+          return fundingCalls(plan.steps, targets);
+        },
+        { ...(opts?.onBroadcast ? { onBroadcast: opts.onBroadcast } : {}), wrapped: nativeSymbol !== null },
+      ),
+    [send, token, permit3, settlement, owner, nativeSymbol],
   );
 
   const revoke = useCallback(
-    () => send(({ state }) => revokeCalls(state, { token: token!, permit3: permit3!, settlement: settlement! })),
+    () => send(async ({ reread }) => revokeCalls(await reread(), { token: token!, permit3: permit3!, settlement: settlement! })).then(() => undefined),
     [send, token, permit3, settlement],
   );
 
   return { funding, mismatch, busy: busy || inFlight(tx), error, tx, fund, revoke, refresh };
+}
+
+/**
+ * The spender an ERC-20 `approve` call targets when it already holds a NON-zero allowance
+ * (the case some tokens refuse to change without a reset to 0), else null.
+ */
+function standingSpender(call: Call, token: Address, settlement: Address, state: FundingState | undefined): Address | null {
+  if (!state || call.to.toLowerCase() !== token.toLowerCase()) return null;
+  try {
+    const d = decodeFunctionData({ abi: erc20Abi, data: call.data });
+    if (d.functionName !== "approve") return null;
+    const [spender] = d.args as readonly [Address, bigint];
+    // The direct surface (Settlement) and the Permit3 leg each carry their own allowance.
+    const standing = spender.toLowerCase() === settlement.toLowerCase() ? (state.directAllowance ?? 0n) : state.erc20Allowance;
+    return standing > 0n ? spender : null;
+  } catch {
+    return null;
+  }
 }

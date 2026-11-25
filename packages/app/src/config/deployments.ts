@@ -7,6 +7,7 @@ export {
   exclusivityForMarket,
   isPullMarket,
   nativeOutFor,
+  quotedNativeUnwrap,
   parseDeployments,
   solverForMarket,
   type DeploymentConfig,
