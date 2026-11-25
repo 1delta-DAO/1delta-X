@@ -441,7 +441,7 @@ describe("Quoter: the filler's real pricing for the order shape", () => {
     expect(r.ok && [r.quote.strategy, r.quote.delivery]).toEqual(["route", "direct"]);
   });
 
-  it("native-out (task 30): never quoted while NATIVE_BALANCE is off (the app then never signs it), never on pull", async () => {
+  it("native-out (task 30): never quoted while NATIVE_BALANCE is off (the app then never signs it); on pull only by spot's WRBTC reserve", async () => {
     // "" = off explicitly: unset now means the SDK's deployed chain-30 view (2026-10-15).
     const cfg = loadConfig({ ...ENV, INVENTORY_ENABLED: "1", NATIVE_BALANCE: "" });
     const { chain } = fake();
@@ -451,7 +451,7 @@ describe("Quoter: the filler's real pricing for the order shape", () => {
     const native = await e.quote({ ...req, delivery: "direct", nativeOut: true });
     expect(!native.ok && native.reason).toMatch(/NATIVE_BALANCE unset/);
     const pull = await e.quote({ ...req, nativeOut: true });
-    expect(!pull.ok && pull.reason).toMatch(/DIRECT only/);
+    expect(!pull.ok && pull.reason).toMatch(/spot's WRBTC reserve only/);
   });
 
   it("SPOT (INVENTORY-POLICY §9): a small USD₮0 → WRBTC ticket is quoted from the wallet's reserve at SPOT_CHARGE_GAS, above the pool's own output", async () => {

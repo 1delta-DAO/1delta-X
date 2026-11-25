@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useReducer, useState } from "react";
+import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 
 import { buildSoftCancel, encodeCancelOrders, signOrder, signSoftCancel } from "@1delta-x/sdk";
 import { createPublicClient, createWalletClient, custom, formatUnits, zeroAddress, type Address } from "viem";
@@ -16,7 +16,7 @@ import { RaffleNotice } from "./components/Raffle";
 import { promotionRunsOn } from "./config/promotion";
 import { TermsLink } from "./components/TermsLink";
 import { chainById, chainLabel } from "./config/chains";
-import { deploymentFor, exclusivityForMarket, nativeOutFor, signedDelivery, solverForMarket, type NativeOutShape } from "./config/deployments";
+import { deploymentFor, exclusivityForMarket, nativeOutFor, quotedNativeUnwrap, signedDelivery, solverForMarket, type NativeOutShape } from "./config/deployments";
 import { marketById, pairsWith, pinnedToken, symbolsOn, wrappedNativeSymbol } from "./config/markets";
 import { BETA_TOTAL_FILL_CAP_USD, betaCapFor, capCheck, capLimitsNote, openUsd } from "./lib/betaCap";
 import { useChainPools } from "./hooks/useChainPools";
@@ -37,6 +37,7 @@ import { readFillState, readMinValidNonce, readNonceWord, userTxGas, type Reader
 import { appNonces, fillOnceFor, openOrderNonces } from "./lib/nonces";
 import { orderPhase, phaseLine, type PhaseLine } from "./lib/orderLifecycle";
 import { IDLE, inFlight, runTx, txReducer } from "./lib/txFlow";
+import { afterFunding, fundThenSign, type FundingGate } from "./lib/fundingFlow";
 import { fmtWei, fundingButtonLabel, fundingButtonParts, hasLeftover, planFunding, planGasless, unwrapCall, WRAP_GAS_RESERVE_WEI } from "./lib/funding";
 import { detectPermitDomain, gaslessDomain, signGaslessPermit } from "./lib/permit";
 import { buildOrder, inputWei } from "./lib/order";
@@ -49,6 +50,7 @@ import {
   quoteView,
   slippageBpsFor,
   autoSlippageBps,
+  NATIVE_NO_API_ROUTES,
   type FillerQuote,
   type QuoteRequest,
   type SlippageSetting,
@@ -67,6 +69,9 @@ const QUOTE_URL = quoteUrl(import.meta.env.VITE_QUOTE_URL, BOOK_IS_REMOTE);
 
 /** Past this the pool ladder is old enough to say so rather than imply it is live. */
 const STALE_MS = 30_000;
+
+/** How long a signed MARKET order waits for funding that did not complete before it is dropped: ~3 blocks (its quote goes stale). */
+const HOLD_MARKET_MS = 90_000;
 
 const EMPTY_DEPS: TicketDeps = { bids: [], asks: [], tick: 4, balances: {} };
 
@@ -174,8 +179,9 @@ export default function App() {
   // NATIVE-OUT: receiving the wrapped native coin, the maker may ask for the raw coin
   // instead. With a NativeBalance view deployed (task 30) on a DIRECT market the order
   // signs the view as its output token and the solver unwraps and sends the coin (+~25k
-  // gas, no item, no extra approval); otherwise the dormant NativeUnwrapModule shape
-  // (task 28, pull). Market and limit tickets; a TWAP's later slices sign WRBTC.
+  // gas, no item, no extra approval); otherwise the NativeUnwrapModule shape (task 28,
+  // pull). A quoted market ticket signs whichever the filler priced (task 32: its WRBTC
+  // reserve fills the module shape). Market and limit tickets; a TWAP's later slices sign WRBTC.
   const [nativeOutChosen, setNativeOutChosen] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem("x.nativeOut") === "1";
@@ -193,6 +199,8 @@ export default function App() {
   }, []);
   const nativeOutShape: NativeOutShape | undefined = useMemo(() => nativeOutFor(deployment, ticket.marketId), [deployment, ticket.marketId]);
   const nativeOutDirect = !!nativeOutShape && "nativeBalance" in nativeOutShape;
+  /** The NativeUnwrapModule an RBTC ticket signs when the filler's quote priced that shape (its WRBTC reserve). */
+  const unwrapModule = quotedNativeUnwrap(deployment);
   // Offered as its own entry in the RECEIVE dropdown wherever WRBTC could be received
   // (the shape is decided by the WRBTC market once it is picked); ACTIVE only when that
   // market has a shape — else the form honestly shows WRBTC.
@@ -376,14 +384,22 @@ export default function App() {
       tokenIn: payPinned.address,
       tokenOut: recvPinned.address,
       amountIn,
-      // A native-out order: DIRECT through the NativeBalance view (the filler resolves a
-      // `nativeOut` request to direct), PULL for the module shape (lib/order.ts `nativeOut`).
-      delivery: nativeOutActive ? (nativeOutDirect ? ("direct" as const) : ("pull" as const)) : quoteDelivery(deployment, ticket.marketId),
+      // A native-out order (task 32): `auto` where both RBTC shapes can be signed, so the
+      // filler prices the NativeBalance view (DIRECT, its pool routes) AND the NativeUnwrapModule
+      // item (PULL, its WRBTC reserve) and names the one it priced (`nativeShape`); else the
+      // one shape there is: DIRECT for the view, PULL for the module.
+      delivery: nativeOutActive
+        ? nativeOutDirect && unwrapModule
+          ? ("auto" as const)
+          : nativeOutDirect
+            ? ("direct" as const)
+            : ("pull" as const)
+        : quoteDelivery(deployment, ticket.marketId),
       ...(wallet.address ? { maker: wallet.address } : {}),
       ...(quoteWithPermit ? { funding: "permit" as const } : {}),
       ...(nativeOutActive ? { nativeOut: true } : {}),
     };
-  }, [ticket.mode, ticket.amount, ticket.amountStr, ticket.marketId, ticket.side, ticket.payToken, deployment, chainId, payPinned, recvPinned, spendableWei, wallet.address, quoteWithPermit, tooSmall !== null, nativeOutActive, nativeOutDirect]);
+  }, [ticket.mode, ticket.amount, ticket.amountStr, ticket.marketId, ticket.side, ticket.payToken, deployment, chainId, payPinned, recvPinned, spendableWei, wallet.address, quoteWithPermit, tooSmall !== null, nativeOutActive, nativeOutDirect, unwrapModule]);
   const marketQuote = useMarketQuote(QUOTE_URL, quoteReq);
   // Defence in depth: a quote is only THE price for the request it answers (same pay
   // amount and tokens) — never one left over from a previous amount or pair (it priced,
@@ -598,7 +614,24 @@ export default function App() {
 
   const [signing, setSigning] = useState(false);
   /** The order card's in-flight phase, before the book has a row for it. */
-  const [signPhase, setSignPhase] = useState<"signing" | "posting" | null>(null);
+  const [signPhase, setSignPhase] = useState<"signing" | "funding" | "held" | "posting" | null>(null);
+  // SIGN WHILE FUNDING MINES (task 32): a ticket that still needs funding transactions is
+  // signed as soon as they are broadcast, and posted when the last receipt lands (the book
+  // refuses an order with nothing fillable yet). If the funding does not complete (a
+  // rejected or failed step), the signed order is HELD: the form offers only the missing
+  // step, and the order posts as soon as the funding covers it, with no new signature.
+  const heldRef = useRef<((ok: boolean) => void) | null>(null);
+  const [held, setHeld] = useState(false);
+  const releaseHeld = useCallback((ok: boolean) => {
+    const resolve = heldRef.current;
+    heldRef.current = null;
+    setHeld(false);
+    resolve?.(ok);
+  }, []);
+  const fundingCovered = fundingPlan?.covered ?? false;
+  useEffect(() => {
+    if (held && fundingCovered) releaseHeld(true);
+  }, [held, fundingCovered, releaseHeld]);
   const [receipt, setReceipt] = useState<Receipt | null>(null);
   const [signError, setSignError] = useState<string | null>(null);
   const [connectRequest, setConnectRequest] = useState(0);
@@ -620,11 +653,13 @@ export default function App() {
   const [riskOpen, setRiskOpen] = useState(false);
   const { acknowledged, accept } = useAcknowledgement();
 
-  // A receipt describes one ticket; switching market, side or type makes it stale.
+  // A receipt describes one ticket; switching market, side or type makes it stale (and a
+  // held order with it: it was signed for the ticket that is gone).
   useEffect(() => {
     setReceipt(null);
     setSignError(null);
-  }, [ticket.marketId, ticket.side, ticket.mode]);
+    releaseHeld(false);
+  }, [ticket.marketId, ticket.side, ticket.mode, releaseHeld]);
 
   /**
    * Build the EIP-712 order for one spec on one market, and have the wallet sign it.
@@ -650,6 +685,12 @@ export default function App() {
         quoteStrategy?: string;
         /** Receive the raw native coin: the NativeBalance view (direct) or the NativeUnwrapModule shape (pull). */
         nativeOut?: NativeOutShape | undefined;
+        /**
+         * Signed while its funding mines: what the wallet WILL hold of the pay token once it
+         * lands (the funded input). The input cap reads at least this, never the pre-wrap
+         * balance (which would shrink the order and scale its outputs).
+         */
+        fundedWei?: bigint;
       },
     ): Promise<SignedOrder> => {
       if (!signer || !wallet.address) throw new Error(t("wallet not connected"));
@@ -686,7 +727,8 @@ export default function App() {
             : null,
         open: openOrderNonces(orderbook.orders(), maker),
       });
-      const raw = balanceWei(paySymbol);
+      const held0 = balanceWei(paySymbol);
+      const raw = spec.fundedWei !== undefined && (held0 === undefined || held0 < spec.fundedWei) ? spec.fundedWei : held0;
 
       // The module shape is pull (no solver, no window); the NativeBalance shape keeps the
       // market's DIRECT solver — the one that unwraps and sends the coin. Pull markets: the
@@ -725,8 +767,35 @@ export default function App() {
   );
 
   const planNow = plan;
-  const sign = useCallback(async () => {
-    if (!q || !planNow) return;
+  /**
+   * Sign the ticket and post it. `funding` (fund-and-sign, task 32): the order is signed
+   * while its funding transactions mine; `signed()` tells the funding flow the signature is
+   * done (it may re-prompt a missing step only then), and the order is posted once `done`
+   * says the funding completed, else held until it does.
+   */
+  const signTicket = useCallback(async (funding?: FundingGate) => {
+    if (!q || !planNow) {
+      funding?.signed();
+      return;
+    }
+    // Wait for the funding (the signature is done), holding the signed order when it does
+    // not complete: a market ticket for ~3 blocks (its quote goes stale), anything else until
+    // a minute before it expires. False = not posted.
+    const funded = (expiry: bigint, market: boolean): Promise<boolean> =>
+      afterFunding(
+        funding,
+        () =>
+          new Promise<boolean>((resolve) => {
+            heldRef.current = resolve;
+            setHeld(true);
+            const untilExpiry = Number(expiry) * 1000 - Date.now() - 60_000;
+            const ms = Math.max(0, market ? Math.min(HOLD_MARKET_MS, untilExpiry) : untilExpiry);
+            setTimeout(() => {
+              if (heldRef.current === resolve) releaseHeld(false);
+            }, ms);
+          }),
+        setSignPhase,
+      );
     setSigning(true);
     setSignPhase("signing");
     setReceipt(null);
@@ -743,12 +812,19 @@ export default function App() {
       let pull = false;
       // …and which strategy priced it: a ROUTE pull quote signs the solver's window.
       let quoteStrategy: string | undefined;
+      let nativeOut = nativeOutActive ? nativeOutShape : undefined;
       if (plan.kind === "market" && quoteReq) {
         const fresh = await marketQuote.refresh();
         plan = planWith(termsOf(fresh)) ?? plan;
         quoted = !!plan.quoted;
         pull = quoted && quoteReq.delivery === "auto" && fresh?.delivery === "pull";
         if (pull) quoteStrategy = fresh?.strategy;
+        // RBTC out: the shape the quote priced (the filler's reserve fills the unwrap item,
+        // its routes the NativeBalance view). Unquoted, the market's own shape.
+        if (quoted && nativeOutActive && fresh?.nativeShape === "unwrap") {
+          if (!unwrapModule) throw new Error(t("quote: priced RBTC through the unwrap module, which this deployment does not name"));
+          nativeOut = { module: unwrapModule };
+        }
       }
       const undeployed = deployment === null ? t(" · domain not deployed") : "";
       const spec: SliceSpec = {
@@ -764,7 +840,8 @@ export default function App() {
         // is due can be signed now. Each later slice is signed — by the maker,
         // from the Open orders row — when it comes due, and only a signed
         // slice can fill.
-        const signed = await signDraft({ ...spec, marketId, side, orders: plan.orders, kind: "twap" });
+        const signed = await signDraft({ ...spec, marketId, side, orders: plan.orders, kind: "twap", ...(funding ? { fundedWei: funding.fundedWei } : {}) });
+        if (!(await funded(signed.order.expiry, false))) throw new Error(t("The funding did not complete, so the signed order was not posted. Sign it again"));
         setSignPhase("posting");
         const order = await orderbook.place({
           marketId,
@@ -804,8 +881,7 @@ export default function App() {
       // Sign FIRST. Nothing is recorded — no fill, no row — until there is a
       // signature behind it, so a declined or failed signature leaves no
       // phantom trade in the history (G-TS_SIGN-3, G-TS_SIGN-15).
-      const nativeOut = nativeOutActive ? nativeOutShape : undefined;
-      let signed = await signDraft({ ...spec, marketId, side, kind: plan.kind, pull, quoteStrategy, nativeOut });
+      let signed = await signDraft({ ...spec, marketId, side, kind: plan.kind, pull, quoteStrategy, nativeOut, ...(funding ? { fundedWei: funding.fundedWei } : {}) });
       // Gasless funding: a second prompt, the ERC-2612 permit for exactly this order's
       // input, valid until the order's own expiry. It rides with the order to the book.
       if (gaslessActive && deployment && wallet.address && signer && wallet.provider && payMeta.address) {
@@ -821,6 +897,7 @@ export default function App() {
         });
         signed = { ...signed, erc2612Permit };
       }
+      if (!(await funded(signed.order.expiry, plan.kind === "market"))) throw new Error(t("The funding did not complete, so the signed order was not posted. Sign it again"));
       let hash: string = signed.hash;
       setSignPhase("posting");
 
@@ -899,10 +976,25 @@ export default function App() {
       setReceipt(null);
       setSignError(errorText(e));
     } finally {
+      // A signature that failed or was rejected releases the funding flow too.
+      funding?.signed();
       setSigning(false);
       setSignPhase(null);
     }
-  }, [allowanceState, deployment, planNow, q, signDraft, tick, ticket, quoteReq, marketQuote, planWith, termsOf, rawBalances, gaslessActive, wallet.address, wallet.provider, signer, payMeta.address, chainId, nativeOutActive, nativeOutShape]);
+  }, [allowanceState, deployment, planNow, q, signDraft, tick, ticket, quoteReq, marketQuote, planWith, termsOf, rawBalances, gaslessActive, wallet.address, wallet.provider, signer, payMeta.address, chainId, nativeOutActive, nativeOutShape, unwrapModule, releaseHeld]);
+  const sign = useCallback(() => void signTicket(), [signTicket]);
+
+  /**
+   * FUND, AND SIGN WHILE IT MINES (task 32): send every missing funding transaction back to
+   * back (one prompt where the wallet batches), ask for the order signature as soon as they
+   * are broadcast, and post the order when the last receipt lands. One click, and the maker's
+   * part ends with the signature; the wait is shown as "funding, then posting".
+   */
+  const fundAndSign = useCallback(async () => {
+    if (!plan || requiredWei <= 0n) return;
+    const ttl = plan.fundingTtlSeconds;
+    await fundThenSign({ fund: (opts) => allowanceState.fund(requiredWei, ttl, opts), signAndPost: signTicket, fundedWei: requiredWei });
+  }, [plan, requiredWei, allowanceState, signTicket]);
 
   const [orderError, setOrderError] = useState<string | null>(null);
 
@@ -1056,6 +1148,8 @@ export default function App() {
 
   // The order card's one status line: the in-flight phase until the book holds the
   // order, then whatever the book / chain says about it (lib/orderLifecycle).
+  const deliveryShown =
+    nativeOutActive && fitQuote?.nativeShape === "unwrap" ? { direct: false, windowSeconds: 0, overrideBps: 0 } : marketDelivery;
   const orderLine: PhaseLine | null = signPhase
     ? phaseLine({ kind: signPhase })
     : receipt
@@ -1167,7 +1261,7 @@ export default function App() {
               chainLabel: chainLabel(chainId),
               deployed: deployment !== null,
             }}
-            delivery={marketDelivery}
+            delivery={deliveryShown}
             wallet={{ connected: !!wallet.address, onChain, native: { symbol: nativeSymbol, balance: nativeBalance } }}
             autoWrap={
               autoWrap
@@ -1182,6 +1276,9 @@ export default function App() {
             }
             onConnect={() => setConnectRequest((n) => n + 1)}
             onSign={sign}
+            // Fund, then sign while it mines; while a signed order is held, the button only funds.
+            onFundAndSign={held ? undefined : () => void fundAndSign()}
+            nativeNote={nativeOutActive && fitQuote?.nativeNote === NATIVE_NO_API_ROUTES ? t("RBTC is priced on the pools: the API routes deliver WRBTC only") : null}
           />
           <OrderBook
             bids={merged.bids}

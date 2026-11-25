@@ -48,7 +48,14 @@ RIF_HOLDER=0x57079b2d3071eb06cce6dbafb9b0306bcc49b020
 # RIF a spot reserve — spot takes it from the rail (2026-10-20). Default WRBTC.
 # FUNDING=permit2612: a GASLESS maker (no approval, an ERC-2612 permit next to the order):
 # the wallet relays the permit, then fills (2026-10-20).
+# NATIVE_OUT=1: the maker receives RAW RBTC — the app's NativeUnwrapModule PULL shape (the
+# WRBTC leg to the LIVE module 0xB6107a1D…C735 + its MAKE item, ORDERED, fill-once): the
+# wallet pays the WRBTC leg from its reserve with `fillUpTo` and the item unwraps it to the
+# maker in the same tx (task 32 Part 2). SIDE=buy signs it as the app's WRBTC BUY.
 SPOT_TOKEN=${SPOT_TOKEN:-WRBTC}
+NATIVE_OUT=${NATIVE_OUT:-0}
+MODULE=0xB6107a1DEa7Ae04129aBc27ce607249049f3C735
+[ "$NATIVE_OUT" = 0 ] || [ "$SPOT_TOKEN" = WRBTC ] || { echo "NATIVE_OUT needs SPOT_TOKEN=WRBTC"; exit 1; }
 cast rpc anvil_impersonateAccount $OP_WRBTC_HOLDER --rpc-url "$RPC" >/dev/null
 cast send $USDT0 "transfer(address,uint256)" "$OPERATOR" 300000000 --from $OP_WRBTC_HOLDER --unlocked --rpc-url "$RPC" >/dev/null
 if [ "$SPOT_TOKEN" = RIF ]; then
@@ -68,10 +75,12 @@ else
 fi
 KEY=0x$(printf 'c0de%060x' 31); MAKER=$(cast wallet address "$KEY")
 cast rpc anvil_setBalance "$MAKER" 0xDE0B6B3A7640000 --rpc-url "$RPC" >/dev/null
-echo ">> maker $MAKER signs 20 USD₮0 → $SPOT_TOKEN (pull) at ${PRICE_PCT:-98} % of the pool quote"
+echo ">> maker $MAKER signs 20 USD₮0 → $SPOT_TOKEN (pull, ${SIDE:-sell}, NATIVE_OUT=$NATIVE_OUT) at ${PRICE_PCT:-98} % of the pool quote"
 (cd "$PKG" && env RPC_URL=$RPC SETTLEMENT=$SETTLEMENT PERMIT3=$PERMIT3 AGGREGATOR_SOLVER=$SOLVER MAKER_KEY=$KEY MODE=pull \
-  TOKEN_IN=USDT0 TOKEN_OUT=$SPOT_TOKEN FUNDING=${FUNDING:-direct} AMOUNT=20 NONCE=256 PRICE_PCT=${PRICE_PCT:-98} OUT="$WORK/spot.json" npx tsx e2e/sim-order.ts | tail -1)
+  TOKEN_IN=USDT0 TOKEN_OUT=$SPOT_TOKEN FUNDING=${FUNDING:-direct} AMOUNT=20 NONCE=256 PRICE_PCT=${PRICE_PCT:-98} NATIVE_OUT=$NATIVE_OUT SIDE=${SIDE:-sell} \
+  OUT="$WORK/spot.json" npx tsx e2e/sim-order.ts | tail -1)
 B0=$(cast call $OUT_TOKEN 'balanceOf(address)(uint256)' "$MAKER" --rpc-url "$RPC" | awk '{print $1}')
+N0=$(cast balance "$MAKER" --rpc-url "$RPC")
 echo ">> the real filler (inventory with SPOT_RESERVES) fills it from the reserve"
 (cd "$PKG" && env PRIVATE_KEY=$OPERATOR_KEY RPC_URL=$RPC ORDERBOOK_URL=http://unused.invalid DRY_RUN=0 STATE_FILE="$WORK/state.json" \
   SETTLEMENT=$SETTLEMENT PERMIT3=$PERMIT3 LENS=$LENS AGGREGATOR_SOLVER=$SOLVER ROUTE_PROFIT_RECIPIENT=$SOLVER INVENTORY_ENABLED=1 \
@@ -87,5 +96,14 @@ if [ "${FUNDING:-direct}" = permit2612 ]; then
   grep -E "permit" "$WORK/fill.out" | cut -c1-200 | head -4
 fi
 B1=$(cast call $OUT_TOKEN 'balanceOf(address)(uint256)' "$MAKER" --rpc-url "$RPC" | awk '{print $1}')
+if [ "$NATIVE_OUT" = 1 ]; then
+  N1=$(cast balance "$MAKER" --rpc-url "$RPC")
+  OWED=$(python3 -c "import json; print(json.load(open('$WORK/spot.json'))['order']['legsOut'][0]['start'])")
+  GOT=$(echo "$N1 - $N0" | bc)
+  echo "   maker RBTC +$GOT wei (owed $OWED), WRBTC +$(echo "$B1 - $B0" | bc); module WRBTC $(cast call $WRBTC 'balanceOf(address)(uint256)' $MODULE --rpc-url "$RPC" | awk '{print $1}'), RBTC $(cast balance $MODULE --rpc-url "$RPC")"
+  [ "$(echo "$GOT >= $OWED" | bc)" = 1 ] || { echo "!! the maker did not receive the RBTC in the fill"; exit 1; }
+  [ "$B1" = "$B0" ] || { echo "!! the maker received WRBTC, not RBTC"; exit 1; }
+  grep -o 'gas[^,]*estimate [0-9]*' "$WORK/fill.out" | tail -1
+fi
 echo "   maker $SPOT_TOKEN +$(echo "$B1 - $B0" | bc) wei; operator $SPOT_TOKEN $(cast call $OUT_TOKEN 'balanceOf(address)(uint256)' $OPERATOR --rpc-url "$RPC" | awk '{print $1}'), USD₮0 $(cast call $USDT0 'balanceOf(address)(uint256)' $OPERATOR --rpc-url "$RPC" | awk '{print $1}')"
 echo "OK"

@@ -420,10 +420,36 @@ export type NativeOutShape = { nativeBalance: Address } | { module: Address };
  * The native-out shape an order on `marketId` signs, or `undefined` (not offered):
  *  • `{ nativeBalance }` — the deployment has a NativeBalance view AND the market is
  *    DIRECT (a non-zero solver: the view can only be delta-verified, never pulled);
- *  • `{ module }` — else, the NativeUnwrapModule shape (pull; dormant: no deployed filler
- *    can fill it, so a deployment should not list `nativeUnwrap` without a filler for it);
+ *  • `{ module }` — else, the NativeUnwrapModule shape (pull; only the filler's WRBTC spot
+ *    reserve fills it, with `fillUpTo` from its wallet (task 32), never a route — so a
+ *    deployment should list `nativeUnwrap` only where that reserve serves the market);
  *  • `undefined` — neither.
  */
+/**
+ * The NativeUnwrapModule deployed on Rootstock (2026-10-14, docs/deployment-rootstock-beta.md),
+ * bound to that beta Settlement: its `SETTLEMENT()` is immutable, so the code default applies
+ * to that deployment only.
+ */
+export const ROOTSTOCK_NATIVE_UNWRAP = {
+  chainId: 30,
+  settlement: "0xe6EDbb5c49Fb4CFb313476e3B78E274D3584ddf5" as Address,
+  module: "0xB6107a1DEa7Ae04129aBc27ce607249049f3C735" as Address,
+} as const;
+
+/**
+ * The module an RBTC ticket signs when the FILLER'S QUOTE names the `unwrap` shape (task 32:
+ * its WRBTC reserve fills the module's PULL shape with `fillUpTo`): the configured
+ * {@link DeploymentConfig.nativeUnwrap}, else the Rootstock module for the beta Settlement.
+ * Never a default shape on its own ({@link nativeOutFor} stays the configured one): only a
+ * quote that priced it, from a filler that fills it, makes the app sign it.
+ */
+export function quotedNativeUnwrap(deployment: DeploymentConfig | null): Address | undefined {
+  if (!deployment) return undefined;
+  if (deployment.nativeUnwrap) return deployment.nativeUnwrap;
+  const d = ROOTSTOCK_NATIVE_UNWRAP;
+  return deployment.chainId === d.chainId && deployment.settlement.toLowerCase() === d.settlement.toLowerCase() ? d.module : undefined;
+}
+
 export function nativeOutFor(deployment: DeploymentConfig | null, marketId: string): NativeOutShape | undefined {
   if (!deployment) return undefined;
   const solver = solverForMarket(deployment, marketId);

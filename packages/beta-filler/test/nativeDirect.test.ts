@@ -18,7 +18,7 @@ import { legacyRouteConfig, loadConfig, ROOTSTOCK } from "../src/config";
 import { Engine } from "../src/engine";
 import { gasShape } from "../src/gasRatio";
 import { plainShape } from "../src/policy";
-import { parseQuoteRequest, quoteMatches, type IssuedQuote, type QuoteRequest } from "../src/quote";
+import { NATIVE_NO_API_ROUTES, parseQuoteRequest, quoteMatches, type IssuedQuote, type QuoteRequest } from "../src/quote";
 import { classifyRoute, NATIVE_OUT_NOT_ROUTABLE } from "../src/route";
 import { MemoryStateStore } from "../src/state";
 
@@ -57,7 +57,7 @@ function rate(tin: string, tout: string, amt: bigint): bigint {
 }
 
 /** A chain whose solver is v3 (`nativeDelivery()` = (NB, WRBTC)), v3 with native off (`(0, 0)`), pre-v3 (`none`: the getter reverts) or mis-wired. */
-function fake(o: { solverNative?: "v3" | "none" | "other" | "off" } = {}) {
+function fake(o: { solverNative?: "v3" | "none" | "other" | "off"; balance?: bigint } = {}) {
   const w = { owed: 0n, received: 0n, sent: [] as Array<{ data: Hex; gas?: bigint; to?: Address }> };
   const pub: Record<string, unknown> = {
     getCode: async () => "0x60",
@@ -92,7 +92,7 @@ function fake(o: { solverNative?: "v3" | "none" | "other" | "off" } = {}) {
         case "previewFill": return [0n, [w.received], [w.owed]];
         case "previewBump": return 0n;
         case "decimals": return 6;
-        case "balanceOf": return 10n ** 12n;
+        case "balanceOf": return o.balance ?? 10n ** 12n;
       }
       throw new Error(`unexpected read ${functionName}`);
     },
@@ -181,13 +181,11 @@ describe("native quotes: DIRECT, + NATIVE_DIRECT_GAS, bound to the NativeBalance
   const body = { chainId: 30, side: "buy", tokenIn: USDT0, tokenOut: WRBTC, amountIn: "50000000", nativeOut: true };
   const req = (over: Partial<QuoteRequest> = {}): QuoteRequest => ({ chainId: 30, tokenIn: USDT0, tokenOut: WRBTC, amountIn: 50_000_000n, side: "buy", delivery: "direct", maker: MAKER, nativeOut: true, ...over });
 
-  it("parse: `auto` and `direct` resolve to direct, `pull` is refused", () => {
-    for (const delivery of ["auto", "direct"]) {
+  it("parse: the delivery is kept (task 32: `direct` = the NativeBalance shape, `pull` = the unwrap item, `auto` = both)", () => {
+    for (const delivery of ["auto", "direct", "pull"]) {
       const v = parseQuoteRequest({ ...body, delivery }, cfg);
-      expect(v.ok && [v.req.delivery, v.req.nativeOut]).toEqual(["direct", true]);
+      expect(v.ok && [v.req.delivery, v.req.nativeOut]).toEqual([delivery, true]);
     }
-    const p = parseQuoteRequest({ ...body, delivery: "pull" }, cfg);
-    expect(!p.ok && p.reason).toMatch(/direct delivery/);
   });
 
   it("a v3 solver quotes it at the direct fallback + NATIVE_DIRECT_GAS, learned under the `+native` WRBTC shape", async () => {
@@ -231,6 +229,62 @@ describe("native quotes: DIRECT, + NATIVE_DIRECT_GAS, bound to the NativeBalance
     const wrbtcOrder = nativeOrder({ legsOut: [{ token: WRBTC, start: 5n * 10n ** 14n, end: 0n, recipient: zeroAddress }] });
     expect(quoteMatches(q, wrbtcOrder, 1, 30)).toBe(true);
     expect(quoteMatches(q, { ...wrbtcOrder, items: [{ op: ItemOp.TAKE, module: MODULE, amount: 1n, recipient: zeroAddress, data: "0x" }] }, 1, 30)).toBe(false);
+  });
+});
+
+describe("RBTC out on every path (task 32 Part 2): the quote names the shape it priced", () => {
+  // Spot holds a WRBTC reserve (0.0006 WRBTC, $60 at $100k) and fills the NativeUnwrapModule
+  // PULL shape from it; the route fills the NativeBalance DIRECT shape.
+  const SPOT_ENV = { ...ENV, INVENTORY_ENABLED: "1", SPOT_RESERVES: `${WRBTC}:60:3000`, USDT0_RESERVE: "0" };
+  const scfg = loadConfig(SPOT_ENV);
+  const nreq = (over: Partial<QuoteRequest> = {}): QuoteRequest => ({ chainId: 30, tokenIn: USDT0, tokenOut: WRBTC, amountIn: 20_000_000n, side: "buy", delivery: "auto", maker: MAKER, nativeOut: true, ...over });
+
+  it("spot's RBTC out is on by default (the Rootstock module, + SPOT_NATIVE_GAS 35k); NATIVE_UNWRAP_MODULE \"\" turns it off", () => {
+    expect(scfg.policy.spot.nativeUnwrap).toBe(getAddress(ROOTSTOCK.nativeUnwrap));
+    expect(scfg.policy.spot.nativeGas).toBe(35_000n);
+    expect(loadConfig({ ...SPOT_ENV, NATIVE_UNWRAP_MODULE: "" }).policy.spot.nativeUnwrap).toBeUndefined();
+  });
+
+  it("`auto`: the route prices the NativeBalance shape and spot the unwrap item; the cheaper (spot) wins and says `pull` + `unwrap`", async () => {
+    const { chain } = fake({ balance: 6n * 10n ** 14n });
+    const e = await Engine.create({ cfg: scfg, chain, store: new MemoryStateStore(), log: () => {} });
+    const q = await e.quote(nreq());
+    if (!q.ok) throw new Error(q.reason);
+    expect([q.quote.strategy, q.quote.delivery, q.quote.nativeOut, q.quote.nativeShape]).toEqual(["inventory", "pull", true, "unwrap"]);
+    // Spot's gas: SPOT_CHARGE_GAS + SPOT_NATIVE_GAS, × r, under the `+native` spot shape.
+    expect(q.quote.gasUnits).toBe(((150_000n + 35_000n) * 880_000n) / 1_000_000n);
+    expect(q.quote.nativeNote).toBeUndefined(); // a $20 ticket would not ask the API routes anyway
+    // An unwrap quote binds no NativeBalance order: spot gates each fill itself.
+    expect(e.quotes.toJSON().at(-1)!.tokenOut).toBe(WRBTC.toLowerCase());
+    // `direct`: the route alone, the NativeBalance shape.
+    const d = await e.quote(nreq({ delivery: "direct", amountIn: 20_000_001n }));
+    expect(d.ok && [d.quote.strategy, d.quote.delivery, d.quote.nativeShape]).toEqual(["route", "direct", "balance"]);
+    // `pull`: spot alone, the unwrap item.
+    const p = await e.quote(nreq({ delivery: "pull", amountIn: 20_000_002n }));
+    expect(p.ok && [p.quote.strategy, p.quote.delivery, p.quote.nativeShape]).toEqual(["inventory", "pull", "unwrap"]);
+  });
+
+  it("no WRBTC reserve, or NATIVE_UNWRAP_MODULE off: `auto` falls to the route's NativeBalance shape, `pull` is refused", async () => {
+    for (const env of [{ ...SPOT_ENV, NATIVE_UNWRAP_MODULE: "" }, { ...SPOT_ENV, SPOT_RESERVES: `${getAddress(ROOTSTOCK.usdrif)}:50:500` }]) {
+      const { chain } = fake({ balance: 6n * 10n ** 14n });
+      const e = await Engine.create({ cfg: loadConfig(env), chain, store: new MemoryStateStore(), log: () => {} });
+      const q = await e.quote(nreq());
+      expect(q.ok && [q.quote.strategy, q.quote.delivery, q.quote.nativeShape]).toEqual(["route", "direct", "balance"]);
+      const p = await e.quote(nreq({ delivery: "pull", amountIn: 20_000_003n }));
+      expect(p.ok).toBe(false);
+    }
+  });
+
+  it("a large `auto` ticket: the API routes cannot deliver RBTC in the fill, so the pools price it and the quote says so", async () => {
+    const big = loadConfig({ ...SPOT_ENV, SUSHI_ENABLED: "1" });
+    const { chain } = fake({ balance: 6n * 10n ** 14n });
+    const e = await Engine.create({ cfg: big, chain, store: new MemoryStateStore(), log: () => {} });
+    const q = await e.quote(nreq({ amountIn: 900_000_000n })); // $900: spot passes (over $100), the API routes would be asked
+    if (!q.ok) throw new Error(q.reason);
+    expect([q.quote.strategy, q.quote.delivery, q.quote.nativeShape, q.quote.nativeNote]).toEqual(["route", "direct", "balance", NATIVE_NO_API_ROUTES]);
+    // A small ticket (no API leg would run for it) carries no note.
+    const small = await e.quote(nreq({ amountIn: 20_000_000n }));
+    expect(small.ok && small.quote.nativeNote).toBeUndefined();
   });
 });
 

@@ -2,7 +2,7 @@
  * SPOT reserves (INVENTORY-POLICY §9, ./src/spot.ts): small tickets filled from the wallet,
  * valued at the pool with half its fee handed to the maker, quoted at a direct swap's gas; reserves kept in a band against USD₮0.
  */
-import { OrderSide, type Order } from "@1delta-x/sdk";
+import { forLegPreFund, ItemOp, ItemPolicy, OrderSide, SETTLEMENT_ABI, withFillOnce, withItemPolicy, type Order } from "@1delta-x/sdk";
 import { decodeFunctionData, encodeAbiParameters, getAddress, keccak256, parseTransaction, zeroAddress, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { describe, expect, it } from "vitest";
@@ -357,5 +357,70 @@ describe("gasless makers (2026-10-20): spot relays the maker's ERC-2612 permit, 
     const ok = fakeChain({ [WRBTC.toLowerCase()]: 6n * 10n ** 14n }, { received: 20_000_000n, paid: tight });
     expect(await spot(ok.chain).s.fill(host(), entry(order(USD0, 20_000_000n, WRBTC, tight)) as never, USD0, WRBTC)).toMatchObject({ status: "pending" });
     expect(t.sent).toHaveLength(0);
+  });
+});
+
+describe("RBTC out (task 32 Part 2): spot fills the NativeUnwrapModule PULL shape from its WRBTC reserve", () => {
+  const MODULE = getAddress(ROOTSTOCK.nativeUnwrap);
+  const paid = 193n * 10n ** 12n;
+  const itemData = (payout: Address) => encodeAbiParameters([{ type: "uint256" }, { type: "address" }], [forLegPreFund(0, WRBTC, 0), payout]);
+  /** The app's shape (lib/order.ts `nativeOut.module`): the WRBTC leg to the module + one MAKE item unwrapping it to the maker, ORDERED. */
+  const nativeOrder = (over: Partial<Order> = {}) =>
+    order(USD0, 20_000_000n, WRBTC, paid, {
+      legsOut: [{ token: WRBTC, start: paid, end: 0n, recipient: MODULE }],
+      timing: withItemPolicy(withFillOnce(0n), ItemPolicy.ORDERED),
+      items: [{ op: ItemOp.MAKE, module: MODULE, amount: 0n, recipient: zeroAddress, data: itemData(zeroAddress) }],
+      ...over,
+    });
+
+  it("classify takes exactly the app's shape (payout = the maker) and nothing else item-bearing", () => {
+    const { s } = spot(fakeChain({}, { received: 1n, paid: 1n }).chain);
+    expect(s.classify(entry(nativeOrder()) as never, ACCOUNT.address)).toMatchObject({ ok: true, tokenIn: USD0, tokenOut: WRBTC, nativeOut: true });
+    // A third-party payout, a validator, a foreign item: refused.
+    const stranger = getAddress("0x00000000000000000000000000000000000000dd");
+    const third = nativeOrder({ items: [{ op: ItemOp.MAKE, module: MODULE, amount: 0n, recipient: zeroAddress, data: itemData(stranger) }] });
+    expect(s.classify(entry(third) as never, ACCOUNT.address).ok).toBe(false);
+    expect(s.classify(entry(nativeOrder({ validators: [{ module: stranger, data: "0x" }] as never })) as never, ACCOUNT.address).ok).toBe(false);
+    expect(s.classify(entry(nativeOrder({ items: [{ op: ItemOp.TAKE, module: stranger, amount: 1n, recipient: zeroAddress, data: "0x" }] })) as never, ACCOUNT.address).ok).toBe(false);
+    // NATIVE_UNWRAP_MODULE "": not spot's.
+    const off = loadConfig({ ...ENV, NATIVE_UNWRAP_MODULE: "" });
+    const s2 = new SpotFiller(off, fakeChain({}, { received: 1n, paid: 1n }).chain, new Budget({}), new Guard(off.gas), new GasRatios(off.gas.defaultReceiptRatioPpm), deps);
+    expect(s2.classify(entry(nativeOrder()) as never, ACCOUNT.address).ok).toBe(false);
+  });
+
+  it("quote: the WRBTC ticket's price with SPOT_NATIVE_GAS on top, tagged `unwrap`; never for a non-WRBTC payout", async () => {
+    const { s } = spot(fakeChain({ [WRBTC.toLowerCase()]: 6n * 10n ** 14n }, { received: 1n, paid: 1n }).chain);
+    const plain = await s.quote(USD0, WRBTC, 20_000_000n, GAS_PRICE);
+    const native = await s.quote(USD0, WRBTC, 20_000_000n, GAS_PRICE, false, true);
+    if (!plain.ok || !native.ok) throw new Error("no quote");
+    expect(native.candidate.native).toBe("unwrap");
+    expect(native.candidate.grossOut).toBe(plain.candidate.grossOut);
+    expect(native.candidate.gasUnits).toBe(plain.candidate.gasUnits + (35_000n * 880_000n) / 1_000_000n);
+    expect(await s.quote(WRBTC, USD0, 10n ** 14n, GAS_PRICE, false, true)).toMatchObject({ ok: false, reason: expect.stringMatching(/native-out/) });
+  });
+
+  it("fill: one fillUpTo from the wallet (the item unwraps inside it), gated with the item's gas", async () => {
+    const { sent, chain } = fakeChain({ [WRBTC.toLowerCase()]: 6n * 10n ** 14n }, { received: 20_000_000n, paid });
+    const { s } = spot(chain);
+    const h = host();
+    const out = await s.fill(h, entry(nativeOrder()) as never, USD0, WRBTC, undefined, true);
+    expect(out, h.skips.join("; ")).toMatchObject({ status: "pending", strategy: "inventory", paid, received: 20_000_000n });
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.to.toLowerCase()).toBe(ENV.SETTLEMENT.toLowerCase());
+    expect(decodeFunctionData({ abi: SETTLEMENT_ABI, data: sent[0]!.data }).functionName).toBe("fillUpTo");
+  });
+
+  it("the inventory Filler routes it to spot (consider) and quotes it only through spot", async () => {
+    const { sent, chain } = fakeChain({ [WRBTC.toLowerCase()]: 6n * 10n ** 14n }, { received: 20_000_000n, paid });
+    const { s, guard } = spot(chain);
+    const f = new Filler(cfg, chain, new Budget({}), () => {}, () => {}, guard);
+    f.attachSpot(s);
+    expect(f.accepts(entry(nativeOrder()) as never)).toBe(true);
+    const out = await f.consider(entry(nativeOrder()) as never);
+    expect(out).toMatchObject({ status: "pending", strategy: "inventory" });
+    expect(sent).toHaveLength(1);
+    const q = await f.quoteInventory(USD0, WRBTC, 20_000_000n, GAS_PRICE, false, true);
+    expect(q.ok && q.candidate.native).toBe("unwrap");
+    expect(await f.quoteInventory(USDRIF, getAddress(ROOTSTOCK.usdt0), 10n ** 19n, GAS_PRICE, false, true)).toMatchObject({ ok: false });
   });
 });

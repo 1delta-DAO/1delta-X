@@ -76,6 +76,16 @@ app's RBTC receipts move to the capital-free `NativeBalance` + solver v3 design:
 docs/native-rbtc-delivery-plan.md. Order shape and fork proof: tasks/28 and
 `packages/modules/transfer/test/fork/NativeUnwrapRootstock.fork.t.sol`.
 
+**Filled by the filler's spot reserve** (task 32 Part 2, 2026-11-25, fork-proven). The
+operator EOA's `fillUpTo` pays the WRBTC leg from its spot reserve and the item unwraps it
+to the maker in the same transaction (`packages/beta-filler/e2e/spot-fork.sh NATIVE_OUT=1`,
+SELL and `SIDE=buy`, against the live Settlement and this module: the maker received exactly
+the owed RBTC, the module was left empty; estimate 203.7k vs 171.2k for the WRBTC fill).
+Spot quotes `nativeOut` tickets on this shape (`nativeShape: "unwrap"`, pull) whenever
+`NATIVE_UNWRAP_MODULE` (default: this address) is set and WRBTC is a spot reserve; the app
+signs it only on such a quote (its code default for this Settlement). The route solver still
+cannot fill it.
+
 ## AggregatorFillSolver v3 + NativeBalance (2026-10-15) — task 30, native RBTC delivery
 
 Deployed with `make deploy-native-delivery BROADCAST=1`

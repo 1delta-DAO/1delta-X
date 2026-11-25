@@ -8,6 +8,7 @@ export {
   exclusivityForMarket,
   isPullMarket,
   nativeOutFor,
+  quotedNativeUnwrap,
   parseDeployments,
   routePullExclusivity,
   signedDelivery,

@@ -53,7 +53,10 @@ export const dashboard: Record<string, string> = {
   // wallet
   "wallet not available": "billetera no disponible",
   "Transaction": "Transacción",
-  "Reset the approval to 0": "Restablecer la aprobación a 0",
+  "Funding confirmed, but the wallet's node still reads it as missing. Try again in a block":
+    "Financiación confirmada, pero el nodo de la billetera aún no la ve. Inténtalo de nuevo en un bloque",
+  "the wallet has not confirmed the batch yet; check your wallet's activity":
+    "la billetera aún no ha confirmado el lote; revisa la actividad de tu billetera",
   "{symbol} wrapped, but the balance is still short. Try again": "{symbol} envuelto, pero el saldo sigue siendo insuficiente. Inténtalo de nuevo",
 
   // lib/chain.ts, config

@@ -100,10 +100,10 @@ describe("the native-out shape", () => {
 describe("native-out quotes", () => {
   const body = { chainId: 30, side: "buy", tokenIn: ROOTSTOCK.usdt0, tokenOut: WRBTC, amountIn: "50000000", delivery: "auto", nativeOut: true };
 
-  it("parse: DIRECT now (task 30 — an `auto` resolves to it), pull refused, a boolean only", () => {
+  it("parse: the delivery names the shape (task 32: `auto` prices both), a boolean only", () => {
     const v = parseQuoteRequest(body, cfg);
-    expect(v.ok && [v.req.delivery, v.req.nativeOut]).toEqual(["direct", true]);
-    expect(parseQuoteRequest({ ...body, delivery: "pull" }, cfg).ok).toBe(false);
+    expect(v.ok && [v.req.delivery, v.req.nativeOut]).toEqual(["auto", true]);
+    expect(parseQuoteRequest({ ...body, delivery: "pull" }, cfg).ok).toBe(true);
     expect(parseQuoteRequest({ ...body, nativeOut: "yes" }, cfg).ok).toBe(false);
   });
 

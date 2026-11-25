@@ -87,7 +87,8 @@ export interface BuildOrderArgs {
    *    deployed `NativeBalance` view (SDK `nativeOutLeg`), DIRECT delivery to `solver`
    *    (required): the solver routes into WRBTC, unwraps it and sends the coin, and the
    *    settler verifies the maker's NATIVE balance delta. No item, no extra approval.
-   *  • `{ module }` (task 28, dormant — no deployed filler can fill it): the leg is
+   *  • `{ module }` (task 28; filled by the filler's WRBTC spot reserve with `fillUpTo`,
+   *    never by the route solver, task 32 — signed when a quote priced it): the leg is
    *    delivered to the NativeUnwrapModule and one MAKE item unwraps it, PULL delivery
    *    only (no `solver`, no `exclusivity`: the module, not the maker, is the leg's
    *    recipient, so neither a delta-verify check nor a window carrier would hold).
