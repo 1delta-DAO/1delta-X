@@ -12,6 +12,8 @@ import { loadConfig, ROOTSTOCK } from "../src/config";
 import { rankRoutes } from "../src/route";
 import {
   awaitBySize,
+  isSwaptoxSmallCut,
+  swaptoxSmallCutReason,
   SWAPTOX_AMOUNT_IN_OFFSET,
   SWAPTOX_DEADLINE_SECONDS,
   SWAPTOX_EXECUTOR_ROOTSTOCK,
@@ -232,6 +234,14 @@ describe("awaitBySize: a small ticket stops waiting at the small deadline, a lar
   });
   it("a valuation that resolves late still decides (the call keeps running meanwhile)", async () => {
     expect(await awaitBySize(after(200, "route"), { smallMs: 20, isLarge: after(100, true), onSmall })).toBe("route");
+  });
+});
+
+describe("the small-ticket cut is not a source failure", () => {
+  it("recognises exactly our own cut reason", () => {
+    expect(isSwaptoxSmallCut(swaptoxSmallCutReason(2_500, 500))).toBe(true);
+    expect(isSwaptoxSmallCut("swaptox: The operation was aborted due to timeout")).toBe(false);
+    expect(isSwaptoxSmallCut("swaptox: HTTP 504")).toBe(false);
   });
 });
 

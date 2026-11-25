@@ -75,7 +75,7 @@ import { sanitize } from "./sanitize";
 import { classifyMiss, SourceHealth } from "./sourceHealth";
 import { buildNordsternPlan, fetchNordsternRoute, type NordsternQuote } from "./nordstern";
 import { buildSushiPlan, fetchSushiRoute, type SushiQuote } from "./sushi";
-import { awaitBySize, buildSwaptoxPlan, fetchSwaptoxRoute, SWAPTOX_ROUTER_ABI, type SwaptoxQuote } from "./swaptox";
+import { awaitBySize, buildSwaptoxPlan, fetchSwaptoxRoute, isSwaptoxSmallCut, SWAPTOX_ROUTER_ABI, swaptoxSmallCutReason, type SwaptoxQuote } from "./swaptox";
 import { okuPools, sushiPools } from "./poolIndexers";
 
 /** A validated API route (pull orders only), with the output it is priced at. */
@@ -589,7 +589,7 @@ export class RouteFiller {
       );
       const [pinned, v] = await Promise.all([
         this.swaptoxPinned(),
-        awaitBySize(call, { smallMs, isLarge, onSmall: () => ({ ok: false, reason: `swaptox: no answer within ${smallMs} ms (ticket under $${sx.largeUsd})` }) as const }),
+        awaitBySize(call, { smallMs, isLarge, onSmall: () => ({ ok: false, reason: swaptoxSmallCutReason(smallMs, sx.largeUsd) }) as const }),
       ]);
       return pinned ? v : ({ ok: false, reason: "swaptox: router executor is not the pinned SWAPTOX_EXECUTOR" } as const);
     };
@@ -603,8 +603,11 @@ export class RouteFiller {
     for (const [name, v] of [["sushi", sushi], ["nordstern", nordstern], ["swaptox", sx]] as const) {
       if (!v) continue;
       // An answer we validated counts as a success even when its gas rules it out below.
+      // Our own small-ticket cut (SwaptoX's `awaitBySize`) says nothing about the source:
+      // the API was still answering, we just stopped waiting. Not recorded, or an hour of
+      // small WRBTC tickets (~5 s answers vs the 3 s cut) would read as an outage.
       if (v.ok) this.sourceHealth.record(name, "ok", at);
-      else this.sourceHealth.record(name, classifyMiss(v.reason), at, sanitize(v.reason));
+      else if (!isSwaptoxSmallCut(v.reason)) this.sourceHealth.record(name, classifyMiss(v.reason), at, sanitize(v.reason));
       // A route whose fill could never be sent under MAX_ROUTE_GAS is not a candidate.
       if (v.ok && !apiRouteFits(v.gasUnits, rc.maxGas)) {
         const reason = `${v.source}: route gas ${v.gasUnits} (+ the fill) would exceed MAX_ROUTE_GAS ${rc.maxGas}`;

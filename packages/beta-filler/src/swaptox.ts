@@ -305,6 +305,16 @@ export async function awaitBySize<T>(call: Promise<T>, a: { smallMs: number; isL
   return (await a.isLarge) ? call : a.onSmall();
 }
 
+/** The refusal {@link awaitBySize}'s caller gives when WE stop waiting on a small ticket. */
+export function swaptoxSmallCutReason(smallMs: number, largeUsd: number): string {
+  return `swaptox: no answer within ${smallMs} ms (ticket under $${largeUsd})`;
+}
+
+/** Whether a refusal is our own small-ticket cut: not a failure of the source (./sourceHealth.ts). */
+export function isSwaptoxSmallCut(reason: string): boolean {
+  return /^swaptox: no answer within \d+ ms \(ticket under \$\d+(\.\d+)?\)$/.test(reason);
+}
+
 /** The router call for a validated route: recipient = the solver, our floor, no permit. */
 export function encodeSwaptoxSwap(a: { quote: SwaptoxQuote; recipient: Address; amountMinOut: bigint; deadline: bigint; referral: Address }): Hex {
   return encodeFunctionData({
