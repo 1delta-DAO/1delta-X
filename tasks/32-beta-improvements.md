@@ -211,7 +211,7 @@ Each item stands alone; check that it is still open before starting it.
    An order posted straight to the orderbook skips `lib/betaCap.ts`. Enforce the $1k
    per-order and per-wallet-open cap in `packages/orderbook-worker` on announce, from the
    orders it already holds.
-3. [ ] **Quoted pull orders carry no priority window** (2026-11-25). Since large `auto`
+3. [x] **Quoted pull orders carry no priority window** (2026-11-25). Since large `auto`
    quotes may price the route on PULL (`ROUTE_AUTO_PULL_USD`), the app signs those as
    plain pull (`App.tsx`: `solver: zeroAddress`, no exclusivity), so another filler can
    take the order at the signed price and keep the route's margin. Name our solver with the

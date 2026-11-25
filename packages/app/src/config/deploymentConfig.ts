@@ -362,6 +362,57 @@ export function exclusivityForMarket(deployment: DeploymentConfig | null, market
   return w.seconds > 0 ? { filler: deployment.solver, seconds: w.seconds, overrideBps: w.overrideBps } : undefined;
 }
 
+/**
+ * The window a QUOTED ROUTE pull order signs when the deployment configures none for its
+ * market (task 32 part 3 item 3): two Rootstock blocks, 5 bps. A DIRECT market's `auto`
+ * quote may come back PULL priced on the ROUTE (an API source, Sushi / Nordstern /
+ * SwaptoX, beat the direct pool route on a large ticket, beta-filler
+ * `ROUTE_AUTO_PULL_USD`). Signed as plain pull, any filler could take it at the
+ * route's price and keep the route's margin; the window gives the solver that quoted it
+ * the first two blocks (an outsider pays `overrideBps` to the maker), then it is open.
+ * Off-by-default's reasons (deploymentConfig "WHY OFF BY DEFAULT") do not apply here:
+ * the inventory EOA did not quote it, and +509 gas is nothing on a ≥ $500 ticket.
+ */
+export const ROUTE_PULL_EXCLUSIVITY: ExclusivityWindow = Object.freeze({ seconds: 60, overrideBps: 5 });
+
+/**
+ * The soft window a pull order on `marketId` signs when its quote was priced on the
+ * ROUTE: the market's solver (the one that quoted it) as `exclusiveFiller`, for the
+ * market's configured window (`marketExclusivity`, else `pullExclusivity`) when that is
+ * non-zero, else {@link ROUTE_PULL_EXCLUSIVITY}. `undefined` without a deployment or a
+ * solver.
+ */
+export function routePullExclusivity(deployment: DeploymentConfig | null, marketId: string): PullExclusivity | undefined {
+  if (!deployment) return undefined;
+  const solver = solverForMarket(deployment, marketId);
+  const filler = solver && solver !== zeroAddress ? solver : deployment.solver;
+  if (!filler || filler === zeroAddress) return undefined;
+  const w = Object.prototype.hasOwnProperty.call(deployment.marketExclusivity, marketId)
+    ? deployment.marketExclusivity[marketId]!
+    : deployment.pullExclusivity;
+  return w.seconds > 0 ? { filler, seconds: w.seconds, overrideBps: w.overrideBps } : { filler, ...ROUTE_PULL_EXCLUSIVITY };
+}
+
+/**
+ * Who an order on `marketId` names, as signed (App.tsx `signDraft`):
+ *  • `pull` (the market's `auto` quote came back PULL): no solver (plain pull) — with
+ *    the {@link routePullExclusivity} window when the quote's `strategy` is `route`, and
+ *    none for an `inventory` quote (the inventory EOA fills those; a window naming the
+ *    solver would make it an outsider paying the premium);
+ *  • a native-out order: the module shape is pull with no solver and no window; the
+ *    NativeBalance shape keeps the market's DIRECT solver;
+ *  • otherwise the market's own delivery: its solver (direct), or pull with its window.
+ */
+export function signedDelivery(
+  deployment: DeploymentConfig | null,
+  marketId: string,
+  o: { pull?: boolean; quoteStrategy?: string; nativeOut?: NativeOutShape },
+): { solver: Address | undefined; exclusivity: PullExclusivity | undefined } {
+  if (o.pull) return { solver: zeroAddress, exclusivity: o.quoteStrategy === "route" && !o.nativeOut ? routePullExclusivity(deployment, marketId) : undefined };
+  if (o.nativeOut) return { solver: "module" in o.nativeOut ? zeroAddress : solverForMarket(deployment, marketId), exclusivity: undefined };
+  return { solver: solverForMarket(deployment, marketId), exclusivity: exclusivityForMarket(deployment, marketId) };
+}
+
 /** How an order on `marketId` receives the RAW native coin, when it may (see {@link nativeOutFor}). */
 export type NativeOutShape = { nativeBalance: Address } | { module: Address };
 
