@@ -155,27 +155,27 @@ transactions and by delivering RBTC inside the fill.
 
 ### Change
 
-1. [ ] **Merge `ca87140`** after review (re-read the balance until the wallet's node
+1. [x] **Merge `ca87140`** after review (re-read the balance until the wallet's node
    catches up).
-2. [ ] **One block for wrap + approve.** The approve does not depend on the wrap's
+2. [x] **One block for wrap + approve.** The approve does not depend on the wrap's
    outcome: it approves the order's exact input, whatever the balance. Send the approve
    right after the wrap is broadcast, without waiting for its receipt; the nonces keep the
    order, so both usually land in the same block. Wait once, for the last receipt, then
    re-read and re-plan as today (a short balance still re-prompts only the missing step).
-3. [ ] **Sign while the funding transactions mine.** Ask for the order signature as soon as
+3. [x] **Sign while the funding transactions mine.** Ask for the order signature as soon as
    the funding transactions are broadcast. The book refuses an order with no fillable
    amount (`orderbook/src/verify.ts`: `fillableAmount > 0n`), so the app holds the signed
    order and posts it when the last funding receipt lands. The user's interactive part ends
    after the signature; the remaining wait is shown as "funding, then posting".
    (Alternative, larger: let the book admit an order whose funding tx is pending and
    re-check it for one or two blocks.)
-4. [ ] **One prompt where the wallet supports it.** Send multi-call funding plans (wrap +
+4. [x] **One prompt where the wallet supports it.** Send multi-call funding plans (wrap +
    approve, the strict-mode Permit3 legs, revoke-all) as one EIP-5792 `wallet_sendCalls`
    request when `wallet_getCapabilities` lists it for chain 30, atomic or not; fall back to
    item 2's back-to-back sends otherwise. Track it with `wallet_getCallsStatus` as one tx
    line. This is route 3 of `docs/account-onboarding.md`; no contract, and the bespoke
    7702 / 7579 approver stays rejected (same doc).
-5. [ ] **RBTC out on every path, delivered in the fill** (no follow-up unwrap):
+5. [x] **RBTC out on every path, delivered in the fill** (no follow-up unwrap):
    - inventory and spot: the deployed, dormant `NativeUnwrapModule` (`0xB6107a1D…C735`)
      pull shape (WRBTC leg to the module + one MAKE item that unwraps to the maker),
      funded from the EOA's WRBTC float. Check that the EOA's `fillUpTo` path can fill such
@@ -184,9 +184,35 @@ transactions and by delivering RBTC inside the fill.
      for RBTC receipts and say so in the quote;
    - the quote names the delivery it priced, so the app never has to offer "receive WRBTC,
      then unwrap".
-6. [ ] Tests: the funding sequence (wrap + approve without an intermediate wait, lagging
+6. [x] Tests: the funding sequence (wrap + approve without an intermediate wait, lagging
    node, rejection of the second prompt, a 5792 wallet stub) and an RBTC receipt per fill
    path on a fork.
+
+**Done (2026-11-25, branch `beta-improvements`):**
+
+- 1–4: `ca87140` cherry-picked; `packages/app/src/lib/fundingFlow.ts` (back-to-back
+  broadcast, one wait, one re-plan with ~a block of re-reads, one re-prompt of what is
+  still missing; EIP-5792 `wallet_sendCalls` with fallback; `fundThenSign` /
+  `afterFunding`), wired in `wallet/useAllowance.ts` and `App.tsx` `fundAndSign`. The
+  funding button goes on to the signature whenever only funding stands in the way; the
+  order shows "Signed · funding confirms, then the order is posted…", and funding that does
+  not complete holds the signed order ("not posted yet: finish the funding step above")
+  until it is covered (market tickets ~90 s, others until a minute before expiry). 5792
+  batches carry no gas price (the wallet picks it).
+- 5: VERIFIED on a fork that the EOA's `fillUpTo` fills the NativeUnwrapModule shape
+  (`e2e/spot-fork.sh NATIVE_OUT=1`, sell and `SIDE=buy`, live Settlement + live module:
+  exact RBTC to the maker in the fill, module empty; estimate 203.7k vs 171.2k WRBTC).
+  Spot now classifies, quotes (`SPOT_NATIVE_GAS` 35k, code default; no wrangler var) and
+  fills it; `nativeOut` quotes keep their delivery (`direct` = NativeBalance via the route,
+  `pull` = the unwrap item via spot, `auto` = both) and name the shape (`nativeShape`); the
+  app asks `auto` where both can be signed and signs what was priced. Inventory directions
+  never pay WRBTC, so spot is the inventory path. API routes: the solver's item path cannot
+  run the pre-funded MAKE on the live Settlement (matchSettle refuses it, PostInputs refuses
+  items), so RBTC receipts stay on the pool routes and a large `auto` RBTC quote carries
+  `nativeNote: "api-routes-wrbtc-only"`, shown in the form.
+- Open risk: an `unwrap` order is fillable by spot alone (the route refuses the shape), so
+  a reserve emptied between quote and fill leaves it resting to expiry; spot quotes it only
+  while the reserve covers the ticket.
 
 ## Part 3. Open gaps from earlier reviews
 

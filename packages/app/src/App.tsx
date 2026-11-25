@@ -179,8 +179,9 @@ export default function App() {
   // NATIVE-OUT: receiving the wrapped native coin, the maker may ask for the raw coin
   // instead. With a NativeBalance view deployed (task 30) on a DIRECT market the order
   // signs the view as its output token and the solver unwraps and sends the coin (+~25k
-  // gas, no item, no extra approval); otherwise the dormant NativeUnwrapModule shape
-  // (task 28, pull). Market and limit tickets; a TWAP's later slices sign WRBTC.
+  // gas, no item, no extra approval); otherwise the NativeUnwrapModule shape (task 28,
+  // pull). A quoted market ticket signs whichever the filler priced (task 32: its WRBTC
+  // reserve fills the module shape). Market and limit tickets; a TWAP's later slices sign WRBTC.
   const [nativeOutChosen, setNativeOutChosen] = useState<boolean>(() => {
     try {
       return window.localStorage.getItem("x.nativeOut") === "1";

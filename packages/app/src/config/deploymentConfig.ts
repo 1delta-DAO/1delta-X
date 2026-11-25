@@ -369,8 +369,9 @@ export type NativeOutShape = { nativeBalance: Address } | { module: Address };
  * The native-out shape an order on `marketId` signs, or `undefined` (not offered):
  *  • `{ nativeBalance }` — the deployment has a NativeBalance view AND the market is
  *    DIRECT (a non-zero solver: the view can only be delta-verified, never pulled);
- *  • `{ module }` — else, the NativeUnwrapModule shape (pull; dormant: no deployed filler
- *    can fill it, so a deployment should not list `nativeUnwrap` without a filler for it);
+ *  • `{ module }` — else, the NativeUnwrapModule shape (pull; only the filler's WRBTC spot
+ *    reserve fills it, with `fillUpTo` from its wallet (task 32), never a route — so a
+ *    deployment should list `nativeUnwrap` only where that reserve serves the market);
  *  • `undefined` — neither.
  */
 /**
