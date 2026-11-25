@@ -207,6 +207,8 @@ Each item stands alone; check that it is still open before starting it.
      bound what can be approved per order and per wallet.
    Optional follow-up: offer a revoke of leftover allowances once the order behind them
    has expired or filled, as one batched prompt (Part 2).
+   Status 2026-11-25: reply drafted in `docs/local/thread-reply-allowances.md` (gitignored);
+   tick once it is posted. No code.
 2. [x] **Per-wallet open-order cap is enforced only in the app** (beta caps, 2026-10-22).
    An order posted straight to the orderbook skips `lib/betaCap.ts`. Enforce the $1k
    per-order and per-wallet-open cap in `packages/orderbook-worker` on announce, from the
@@ -227,6 +229,7 @@ Each item stands alone; check that it is still open before starting it.
    on sells from ~$2.5k, but the EOA held ~1,583 RIF (~$76), so large RIF buys quote
    through swaps. Decide the float (≈ 20k RIF covers the $1k ticket cap), or the relayed
    redemption flow (no float, ~30 s settlement).
+   Status 2026-11-25: open, an operator funding decision (no code).
 6. [x] **API route sources fail silently.** Nordstern answered HTTP 502 for a whole day
    (2026-11-24/25) and nothing alerted; quotes just lost the source. Count per-source
    successes, timeouts and errors, expose them on `/health`, and alert when a source has
