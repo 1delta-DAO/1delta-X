@@ -100,6 +100,11 @@ export interface TxInfo {
   /** Redeem fills: the MoC exec fee the solver pays (wei) and the `qACmin` sent. */
   execFee?: string;
   qACmin?: string;
+  /** Mint-backed redeem fills: the `qTP` (USDRIF) the MoC mint was sent for (instead of `qACmin`). */
+  qTP?: string;
+  /** Redeem fills paying another token than USD₮0: the payout's cost (USD₮0 units) and the USDRIF redeemed. */
+  spendUsd6?: string;
+  redeemedUsdrif?: string;
 }
 
 /**

@@ -20,6 +20,7 @@ const ADMIN_ROUTES: Record<string, string> = {
   "/rebalance-rif": "POST",
   "/rebalance-spot": "POST",
   "/withdraw-solver-rif": "POST",
+  "/approve-solver-rif": "POST",
 };
 
 const json = (v: unknown, status: number, headers: Record<string, string> = {}) =>

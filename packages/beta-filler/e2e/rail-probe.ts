@@ -8,7 +8,10 @@
  *   • sushi — Sushi's swap/v7 API (`assumedAmountOut`, its `gasSpent`);
  *   • nord  — Nordstern's aggregator API (`toAmount`, its `gasEstimate`);
  *   • rail  — the MoC conversion at its own price (USDRIF ⇄ RIF via redeemTP / mintTP at
- *             getPACtp, 0.2 %; RIFP ⇄ RIF via mintTC / redeemTC at getPTCac, 0.15 %)
+ *             getPACtp, 0.2 %; LEGACY RIFP → RIF via the TokenMigrator (× migrationRate)
+ *             then redeemTC at getPTCac, 0.15 %. RIFP here is the legacy 0xf4d2… — the
+ *             token with pools; MoC's current one, 0x7350…, has none, and mintTC mints
+ *             that, so there is no rail INTO legacy RIFP: USD0 → RIFP shows rail n/a)
  *             plus the pool legs it needs, filled from inventory and rebalanced after.
  * Every figure is turned into the USD the user ends up with, minus the gas the fill (and,
  * for the rail, its rebalance) costs at the live minimum gas price × 1.03.
@@ -33,6 +36,8 @@ type Sym = keyof typeof T;
 const QUOTER = "0xb51727c996c68e60f598a923a5006853cd2feb31" as Address;
 const MOC = "0xa27024ed70035e46dba712609fc2afa1c97aa36a" as Address;
 const QUEUE = "0x47f5014115d3bb29b20b5168ee75050d6f8c3bf1" as Address;
+/** Money on Chain's legacy → current RIFP TokenMigrator (verified source on Blockscout, 2026-11-26). */
+const MIGRATOR = "0xc7441a9094411337f4c10ea9e99fefb0f4e8084f" as Address;
 const SOLVER = "0x48dbdC43507767BD51ec0AF2cb9bfa5E35B332F1";
 const qAbi = parseAbi(["function quoteExactInput(bytes path, uint256 amountIn) returns (uint256, uint160[], uint32[], uint256)"]);
 const mAbi = parseAbi(["function getPACtp(address) view returns (uint256)", "function getPTCac() view returns (uint256)", "function tcMintFee() view returns (uint256)", "function tcRedeemFee() view returns (uint256)"]);
@@ -124,8 +129,10 @@ const main = async () => {
   const execRedeemTP = (await c.readContract({ address: QUEUE, abi: queueAbi, functionName: "getExecFee", args: [4] })) as bigint;
   const execMintTP = (await c.readContract({ address: QUEUE, abi: queueAbi, functionName: "getExecFee", args: [3] })) as bigint;
   const execTC = (await c.readContract({ address: QUEUE, abi: queueAbi, functionName: "getExecFee", args: [1] })) as bigint;
-  // RIFP is not in Sushi's price table: value it at MoC's price × RIF's USD price.
-  pxRifp = Number(formatUnits(pTCac, 18)) * (usd[T.RIF.a] ?? 0);
+  // Legacy RIFP migrates to MoC's current RIFP at `migrationRate` (one-way, synchronous).
+  const migRate = (await c.readContract({ address: MIGRATOR, abi: parseAbi(["function migrationRate() view returns (uint256)"]), functionName: "migrationRate" })) as bigint;
+  // RIFP is not in Sushi's price table: value it at MoC's price × the migration rate × RIF's USD price.
+  pxRifp = Number(formatUnits(pTCac, 18)) * Number(formatUnits(migRate, 18)) * (usd[T.RIF.a] ?? 0);
   const TP_FEE = 2_000_000_000_000_000n; // 0.2 %
   const E18 = 10n ** 18n;
   const weiUsd = (w: bigint) => (Number(w) * rbtcUsd) / 1e18;
@@ -135,6 +142,7 @@ const main = async () => {
   const mintTP = (rif: bigint) => (((rif * (E18 - TP_FEE)) / E18) * pACtp) / E18; // RIF → USDRIF
   const mintTC = (rif: bigint) => (((rif * (E18 - tcFee)) / E18) * E18) / pTCac; // RIF → RIFP
   const redeemTC = (rifp: bigint) => (((rifp * pTCac) / E18) * (E18 - tcFee)) / E18; // RIFP → RIF
+  void mintTC; // mints MoC's CURRENT RIFP, not the legacy token the pools trade (no rail into it)
 
   console.log(`gas price ${gasPrice} wei · RBTC $${rbtcUsd.toFixed(0)} · RIF oracle ${formatUnits(pACtp, 18)} USDRIF · RIFP ${formatUnits(pTCac, 18)} RIF · 1k gas = $${gasUsd(1000).toFixed(4)}`);
   console.log(`USD prices (Sushi): RIF $${px("RIF").toFixed(5)} RIFP $${px("RIFP").toFixed(5)} USDRIF $${px("USDRIF").toFixed(5)}\n`);
@@ -170,11 +178,10 @@ const main = async () => {
         rail = (await poolBest("USDRIF", "USD0", mintTP(amt))).out;
         exec = execMintTP;
       } else if (from === "USD0" && to === "RIFP") {
-        const u = (await poolBest("USD0", "USDRIF", amt)).out;
-        rail = mintTC(redeemTP(u)); // USD0 → USDRIF (pool) → RIF (redeemTP) → RIFP (mintTC)
-        exec = execRedeemTP + execTC;
+        rail = null; // mintTC mints the CURRENT RIFP; nothing converts into the legacy token
       } else if (from === "RIFP" && to === "USD0") {
-        rail = (await poolBest("USDRIF", "USD0", mintTP(redeemTC(amt)))).out; // RIFP → RIF → USDRIF → USD0
+        // legacy RIFP → current RIFP (migrator) → RIF (redeemTC) → USDRIF (mintTP) → USD0 (pool)
+        rail = (await poolBest("USDRIF", "USD0", mintTP(redeemTC((amt * migRate) / E18)))).out;
         exec = execMintTP + execTC;
       } else if (from === "USDRIF" && to === "USD0") {
         // The inventory strategy's exit: redeem USDRIF → RIF at the oracle, sell RIF → USD0 on the pools.

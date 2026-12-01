@@ -21,27 +21,50 @@ interface IMocRifCore {
         external
         payable
         returns (uint256 operId);
+
+    /// @dev Pulls up to `qACmax_` RIF from msg.sender into escrow and queues a MintTP
+    ///      op; `qTP_` USDRIF (and the unused RIF) reach `recipient_` when the queue
+    ///      executes, or the whole RIF is refunded if the op fails. Payable: the exec fee.
+    function mintTP(address tp_, uint256 qTP_, uint256 qACmax_, address recipient_, address vendor_)
+        external
+        payable
+        returns (uint256 operId);
+
+    /// @dev The collateral token redemptions deliver (RIF).
+    function acToken() external view returns (address);
+
+    /// @dev MoC's price of RIF in `tp_` units (USDRIF per RIF, 1e18-scaled) — the
+    ///      price redemptions and mints execute at.
+    function getPACtp(address tp_) external view returns (uint256);
 }
 
 interface IMocQueueFees {
     /// @dev Exec fee (wei) for an op of `operType_` — the exact `msg.value`
     ///      `redeemTP` expects: `execCost × block.basefee` (on Rootstock, BASEFEE
     ///      returns the block's minimumGasPrice per RSKIP-412; verified on-fork).
-    ///      `OperType.redeemTP == 4`.
+    ///      `OperType.mintTP == 3`, `OperType.redeemTP == 4`.
     function getExecFee(uint8 operType_) external view returns (uint256);
 
     /// @dev Id of the oldest op still queued. `MocQueue.execute` advances it
     ///      whenever it executes (or fails and refunds) anything, whichever entry
     ///      drove it — the permissionless `MocMultiCollateralGuard.execute()` or
     ///      `executeLiquidatedBucket()`. The solver brackets every measured window
-    ///      with it (see {UsdrifInventorySolver.QueueMovedDuringMeasurement}).
+    ///      with it (see {RootstockInventorySolver.QueueMovedDuringMeasurement}).
     function firstOperId() external view returns (uint256);
 }
 
-/// @title UsdrifInventorySolver
-/// @notice Inventory-funded filler for direct USDRIF→USDT0 exit orders on
-///         Rootstock, plus the async machinery that recycles the received
-///         USDRIF back into USDT0 via MoC's native redemption.
+/// @title RootstockInventorySolver
+/// @notice Rootstock's inventory-funded filler, backed by MoC's native USDRIF ⇄ RIF
+///         redemption AND mint, each in the fill's own transaction:
+///           - USDRIF sells, paid in USD₮0 or any token a venue can buy, the USDRIF
+///             redeemed (`executeFillAndRedeem`, `executeSwapFillAndRedeem`);
+///           - RIF sells, paid the same way, the RIF minted to USDRIF
+///             (`executeFillAndMint`, `executeSwapFillAndMint`);
+///           - RIF buys paid out of the RIF float, refilled by a redemption
+///             (`executeFillSwapAndRedeem`), and USDRIF buys paid out of the USDRIF
+///             float, refilled by a mint (`executeFillSwapAndMint`);
+///         plus the async machinery that recycles what it receives. (Named
+///         `UsdrifInventorySolver` until 2026-11-26; mint entries 2026-12-01.)
 ///
 ///  The flash family fills from borrowed capital inside one atomic tx. That is
 ///  impossible here: MoC redemption is queued — the RIF only exists ~30–90s
@@ -85,23 +108,37 @@ interface IMocQueueFees {
 ///  settlement-enforced amountOut floor, exactly as with any other filler.
 ///
 ///  Supported order shapes: one output token paid out of inventory, one input
-///  token received, NO items (a maker-signed item is the one maker-controlled
-///  hook that runs inside the measured fill — audit 2026-09-30 RIF-2). Both
+///  token received, NO items (a maker-signed item is an arbitrary module call
+///  inside the measured fill — audit 2026-09-30 RIF-2). Tokens themselves may still
+///  run code inside a window (the maker's input on the RIF path is any token):
+///  MoC's proceeds are kept out by the queue bracket, a nested operator call by the
+///  {nonReentrant} lock. Both
 ///  delivery modes fill: a plain order is pulled from inventory via Permit3, and
 ///  a delta-verify order (`timing` bit 104, the mode the app signs) is delivered
 ///  by this contract's own callback — such an order must name THIS contract as
 ///  its `exclusiveFiller` (audit 2026-09-30 RIF-4). Redemption ops are tracked off-chain via the
 ///  `RedemptionInitiated` event + MoC's FIFO signal (`opId < firstOperId()`);
 ///  a failed op refunds the escrowed USDRIF here, ready to re-initiate.
-contract UsdrifInventorySolver {
+contract RootstockInventorySolver {
     IPermit3 public immutable permit3;
     Settlement public immutable settlement;
     IMocRifCore public immutable mocCore;
     IMocQueueFees public immutable mocQueue;
     address public immutable usdrif;
+    /// @notice MoC's collateral token (RIF): what a redemption delivers. Read from
+    ///         `mocCore.acToken()` at construction.
+    address public immutable rif;
 
-    /// @dev `OperType.redeemTP` index in the MoC queue enum {none,mintTC,redeemTC,mintTP,redeemTP,...}.
+    /// @dev `OperType` indexes in the MoC queue enum {none,mintTC,redeemTC,mintTP,redeemTP,...}.
+    uint8 internal constant OPER_MINT_TP = 3;
     uint8 internal constant OPER_REDEEM_TP = 4;
+
+    /// @notice The USD stable the RIF-buying fills must pay in (USD₮0), at par with
+    ///         USDRIF: what lets a fill that RECEIVES RIF be checked against MoC's
+    ///         price. Also the first fill inventory (constructor).
+    address public immutable usdt0;
+    /// @dev `10 ** (18 - usdt0.decimals())`: USD₮0 raw units → USDRIF (18) units.
+    uint256 internal immutable USD_SCALE;
 
     /// @dev Fixed-point unit of `SellRoute.minRateWad`.
     uint256 internal constant WAD = 1e18;
@@ -110,9 +147,18 @@ contract UsdrifInventorySolver {
     ///         {onSettlementFill} accepts. Read once at construction.
     address public immutable EXECUTOR;
 
-    /// @dev 1 = idle, 2 = a delta-verify fill this contract started is waiting for
-    ///      its delivery callback. Single-use: the callback clears it.
-    uint256 private _deliveryArmed = 1;
+    /// @dev ONE slot for the reentrancy lock and the delivery arming: 1 = idle,
+    ///      2 = inside an operator entry ({nonReentrant}), 3 = inside one AND a
+    ///      delta-verify fill it started is waiting for its delivery callback
+    ///      (single-use: the callback drops it back to 2). A plain storage lock — no
+    ///      transient storage (some target EVMs lack it).
+    ///
+    ///      Why the lock (review 2026-12-01 F-3): every entry measures balance deltas,
+    ///      and token hooks, venues and the settlement callback run outside code
+    ///      inside those windows. A CONTRACT operator re-entering a nested fill or
+    ///      `sell` from such a hook could land the nested call's proceeds in the outer
+    ///      delta and have them counted twice.
+    uint256 private _state = 1;
 
     address public owner;
     /// @notice Nominee from {transferOwnership}, pending {acceptOwnership}.
@@ -239,6 +285,34 @@ contract UsdrifInventorySolver {
 
     mapping(address => OutflowBudget) public outflowBudget;
 
+    /// @notice Owner-set wallet that LENDS this contract RIF and USDRIF: a float fill may
+    ///         draw its shortfall from it in the same transaction (`fromFunder` of
+    ///         {executeFillSwapAndRedeem} / {executeFillSwapAndMint}, under the allowance
+    ///         the funder granted), and an operator
+    ///         may pay it back ({returnToFunder}) — at most what it lent. The beta sets
+    ///         the filler's EOA, so its RIF serves RIF buys here and comes back to it
+    ///         once the redemption refilled it, with no owner transaction. `0` = none.
+    ///
+    ///  Why only what it lent (review 2026-12-01 F-1): the funder may BE the operator's
+    ///  own hot key. An operator sweep of any balance to it would hand a stolen key the
+    ///  window budget for nothing in return; paying back a loan moves no value the
+    ///  funder did not put in. Everything else leaves only by fills or the owner.
+    address public funder;
+
+    /// @notice `funder => token => amount` the funder lent and has not been paid back.
+    mapping(address => mapping(address => uint256)) public owedToFunder;
+
+    /// @notice The swap leg of {executeSwapFill} / {executeSwapFillAndRedeem}: spend
+    ///         up to `amountIn` of the inventory token `tokenIn` at the whitelisted
+    ///         `venue` with the operator-built calldata `data`, which must deliver the
+    ///         order's output token to this contract.
+    struct SwapLeg {
+        address venue;
+        address tokenIn;
+        uint256 amountIn;
+        bytes data;
+    }
+
     error NotOwner();
     error NotOperator();
     error NativeTransferFailed();
@@ -290,6 +364,25 @@ contract UsdrifInventorySolver {
     ///      whose `got` is a refund escapes {fillMinRate}. Honest windows never run
     ///      the queue, so refusing costs no liveness (audit 2026-09-30 RIF-1/RIF-2).
     error QueueMovedDuringMeasurement();
+    /// @dev A swap-funded fill paid the maker more of the output token than its swap
+    ///      produced — it would have drawn on inventory the swap leg never bought.
+    error SwapShortOfFill(uint256 swapped, uint256 paidOut);
+    /// @dev {executeFillSwapAndRedeem}'s swap spent more of the maker's token than
+    ///      the fill brought in.
+    error SwapAboveFillInput(uint256 brought, uint256 spent);
+    /// @dev {executeFillSwapAndRedeem} with a `qACmin` below the RIF the fill paid out:
+    ///      the redemption would not refill what left.
+    error RefillBelowPayout(uint256 qACmin, uint256 paidOut);
+    /// @dev A funder draw or return with no {funder} set.
+    error NoFunder();
+    /// @dev An operator entry re-entered (see {_state}).
+    error Reentered();
+    /// @dev A RIF fill brought in less USDRIF than the RIF it paid is worth at MoC's
+    ///      own price (`getPACtp`) — the refill could not cover the payout.
+    /// @dev A MoC-token fill brought in less than it paid out, valued at MoC's price.
+    error BelowMocValue(uint256 got, uint256 paid, uint256 pACtp);
+    /// @dev {returnToFunder} above what the funder lent and has not been paid back.
+    error ReturnAboveLent(address token, uint256 amount, uint256 owed);
     /// @dev {onSettlementFill} called by anyone but the EXECUTOR.
     error OnlyExecutor();
     /// @dev {onSettlementFill} outside a delta-verify fill this contract started.
@@ -303,7 +396,18 @@ contract UsdrifInventorySolver {
     event FillRouteSet(address indexed spent, address indexed received, uint256 minRateWad);
     event OutflowLimitSet(address indexed token, uint256 limit);
     event SellRouteSet(address indexed tokenIn, address indexed tokenOut, uint256 minRateWad, uint256 maxAmountIn);
+    /// @notice A swap-funded fill: the swap at `venue` bought `swapped` of `tokenOut`
+    ///         with `tokenIn`, of which the fill paid `paidOut`; the rest stays here.
+    ///         The measured `tokenIn` spend is charged to {OutflowBudget} as usual.
+    event SwapFilled(
+        address indexed venue, address indexed tokenIn, address indexed tokenOut, uint256 swapped, uint256 paidOut
+    );
+    event FunderSet(address indexed funder);
+    /// @notice `amount` of `token` moved between this contract and the {funder}
+    ///         (`toFunder` = paid back; else drawn for a fill).
+    event FunderMoved(address indexed token, uint256 amount, bool toFunder);
     event RedemptionInitiated(uint256 indexed opId, uint256 qTP, uint256 qACmin, uint256 execFee);
+    event MintInitiated(uint256 indexed opId, uint256 qTP, uint256 qACmax, uint256 execFee);
     event Sold(
         address indexed aggregator,
         address indexed tokenIn,
@@ -322,12 +426,20 @@ contract UsdrifInventorySolver {
         _;
     }
 
+    /// @dev See {_state}. Every operator entry that moves funds takes it.
+    modifier nonReentrant() {
+        if (_state != 1) revert Reentered();
+        _state = 2;
+        _;
+        _state = 1;
+    }
+
     /// @param initialAggregator First whitelisted conversion venue (e.g. the
     ///                          Uniswap v3 SwapRouter02); more via `setAggregator`.
     ///                          Subject to the same refusals as `setAggregator`.
     ///                          No sell route exists yet — `sell` is closed until
     ///                          the owner calls `setSellRoute`.
-    /// @param usdt0 The inventory token paid out on fills — approved to
+    /// @param _usdt0 The inventory token paid out on fills — approved to
     ///              Settlement (via Permit3) once here; further inventory
     ///              tokens can be added later with `setupTokenApproval`.
     constructor(
@@ -337,18 +449,29 @@ contract UsdrifInventorySolver {
         address _mocCore,
         address _mocQueue,
         address _usdrif,
-        address usdt0
+        address _usdt0
     ) {
         permit3 = IPermit3(_permit3);
         settlement = Settlement(_settlement);
         mocCore = IMocRifCore(_mocCore);
         mocQueue = IMocQueueFees(_mocQueue);
         usdrif = _usdrif;
+        rif = IMocRifCore(_mocCore).acToken();
+        usdt0 = _usdt0;
+        USD_SCALE = 10 ** (18 - IERC20(_usdt0).decimals());
         EXECUTOR = address(Settlement(_settlement).EXECUTOR());
         owner = msg.sender;
         emit OwnershipTransferred(address(0), msg.sender);
         isKnownToken[_usdrif] = true;
-        _approveSettlementPull(usdt0);
+        isKnownToken[rif] = true;
+        // ONE standing approval per MoC token, for every redemption (USDRIF) and every
+        // mint (RIF), instead of an approve per fill (an allowance SSTORE each way on
+        // the hot path). MoC pulls only from the caller of `redeemTP`/`mintTP`, i.e.
+        // only when this contract asks it to; `mocCore` is immutable, and the owner can
+        // revoke or renew either grant through {execute}.
+        SafeTransferLib.forceApprove(_usdrif, _mocCore, type(uint256).max);
+        SafeTransferLib.forceApprove(rif, _mocCore, type(uint256).max);
+        _approveSettlementPull(_usdt0);
         _setAggregator(initialAggregator, true);
     }
 
@@ -373,15 +496,17 @@ contract UsdrifInventorySolver {
     function executeFill(Order calldata order, bytes calldata sig, uint256 fillAmountIn, uint256 maxSpent)
         external
         onlyOperator
+        nonReentrant
         returns (uint256[] memory paid)
     {
-        paid = _fillCapped(order, sig, fillAmountIn, maxSpent);
+        (paid,) = _fillCapped(order, sig, fillAmountIn, maxSpent, address(0));
     }
 
     /// @notice Fill a USDRIF→USDT0 order and, in the same transaction, escrow
-    ///         the ENTIRE resulting USDRIF balance into a MoC redemption — the
-    ///         solver's long-USDRIF window is zero; only the RIF leg (queue
-    ///         execution → `sell`) carries market exposure.
+    ///         the USDRIF it brought in into a MoC redemption — the solver's
+    ///         long-USDRIF window is zero; only the RIF leg (queue execution →
+    ///         `sell`, or a RIF buy) carries market exposure. USDRIF already held
+    ///         (the mint-backed float) is left alone.
     /// @param maxSpent See {executeFill}.
     /// @param qACmin Floor on the RIF the redemption may deliver (MoC-enforced;
     ///               the op errors and refunds the USDRIF if the price moves below it).
@@ -391,9 +516,89 @@ contract UsdrifInventorySolver {
         uint256 fillAmountIn,
         uint256 maxSpent,
         uint256 qACmin
-    ) external onlyOperator returns (uint256[] memory paid, uint256 opId) {
-        paid = _fillCapped(order, sig, fillAmountIn, maxSpent);
-        opId = _initiateRedemption(IERC20(usdrif).balanceOf(address(this)), qACmin);
+    ) external onlyOperator nonReentrant returns (uint256[] memory paid, uint256 opId) {
+        uint256 got;
+        (paid, got) = _fillCapped(order, sig, fillAmountIn, maxSpent, usdrif);
+        opId = _initiateRedemption(got, qACmin);
+    }
+
+    /// @notice The mint mirror of {executeFillAndRedeem}: fill a RIF→USD₮0 order
+    ///         and escrow the RIF it brought in into a MoC mint of `qTP` USDRIF —
+    ///         the maker's RIF exits at MoC's price instead of a pool's. The fill
+    ///         must pay USD₮0 and is checked against that price (see {_checkRifIn});
+    ///         the USDRIF lands here as the float {executeFillSwapAndMint} pays from.
+    /// @param qTP USDRIF the mint asks for. Its RIF ceiling is the RIF the fill
+    ///            brought in; MoC refunds what the mint does not use, and the whole
+    ///            RIF if the op fails.
+    function executeFillAndMint(
+        Order calldata order,
+        bytes calldata sig,
+        uint256 fillAmountIn,
+        uint256 maxSpent,
+        uint256 qTP
+    ) external onlyOperator nonReentrant returns (uint256[] memory paid, uint256 opId) {
+        uint256 got;
+        (paid, got) = _fillCapped(order, sig, fillAmountIn, maxSpent, rif);
+        opId = _initiateMint(qTP, got);
+    }
+
+    /// @notice Fill an order whose output token this contract does not hold, by
+    ///         buying it in the same transaction: `swap` spends the inventory token
+    ///         `swap.tokenIn` at a whitelisted venue, the order is then filled out of
+    ///         what the swap delivered. E.g. a maker selling USDRIF for WRBTC is paid
+    ///         from USD₮0 swapped to WRBTC.
+    ///
+    ///         The fill is priced as `swap.tokenIn → received`, so it runs on the
+    ///         SAME owner config as a plain fill of that pair: {fillMinRate}, the
+    ///         per-call {maxOutflowPerFill} and the window {OutflowBudget}, all on the
+    ///         measured `swap.tokenIn` spend. The output token needs no rate of its
+    ///         own; a plain (pull) order needs its Settlement grant
+    ///         ({setupTokenApproval}), a delta-verify order is paid by the callback.
+    ///         Whatever the swap bought beyond the payout stays here as inventory
+    ///         (size it with an exact-output route to leave none).
+    /// @param maxSpent The operator's bound on the OUTPUT token paid by the fill
+    ///        (see {executeFill}); the `swap.tokenIn` spend is bounded by
+    ///        `swap.amountIn`, the venue's allowance.
+    function executeSwapFill(
+        Order calldata order,
+        bytes calldata sig,
+        uint256 fillAmountIn,
+        uint256 maxSpent,
+        SwapLeg calldata swap
+    ) external onlyOperator nonReentrant returns (uint256[] memory paid) {
+        (paid,) = _swapFillCapped(order, sig, fillAmountIn, maxSpent, swap, address(0));
+    }
+
+    /// @notice {executeSwapFill} of a USDRIF-selling order, then the USDRIF it
+    ///         brought in escrowed into a MoC redemption, as {executeFillAndRedeem} —
+    ///         a redemption-backed fill paying the maker any token a venue can buy.
+    function executeSwapFillAndRedeem(
+        Order calldata order,
+        bytes calldata sig,
+        uint256 fillAmountIn,
+        uint256 maxSpent,
+        uint256 qACmin,
+        SwapLeg calldata swap
+    ) external onlyOperator nonReentrant returns (uint256[] memory paid, uint256 opId) {
+        uint256 got;
+        (paid, got) = _swapFillCapped(order, sig, fillAmountIn, maxSpent, swap, usdrif);
+        opId = _initiateRedemption(got, qACmin);
+    }
+
+    /// @notice {executeSwapFill} of a RIF-selling order, then the RIF it brought in
+    ///         escrowed into a MoC mint, as {executeFillAndMint} — a mint-backed fill
+    ///         paying the maker any token a venue can buy with USD₮0.
+    function executeSwapFillAndMint(
+        Order calldata order,
+        bytes calldata sig,
+        uint256 fillAmountIn,
+        uint256 maxSpent,
+        uint256 qTP,
+        SwapLeg calldata swap
+    ) external onlyOperator nonReentrant returns (uint256[] memory paid, uint256 opId) {
+        uint256 got;
+        (paid, got) = _swapFillCapped(order, sig, fillAmountIn, maxSpent, swap, rif);
+        opId = _initiateMint(qTP, got);
     }
 
     /// @dev Run the fill and enforce, on MEASURED balance deltas rather than on
@@ -416,11 +621,20 @@ contract UsdrifInventorySolver {
     ///      — refused in {_fillPair} — and MoC's queue, which anyone can execute
     ///      and which pays this contract its own redemption proceeds or refunds —
     ///      refused by the `firstOperId` bracket below (audit 2026-09-30 RIF-2).
-    function _fillCapped(Order calldata order, bytes calldata sig, uint256 fillAmountIn, uint256 maxSpent)
-        private
-        returns (uint256[] memory paid)
-    {
+    ///
+    ///      `want` (non-zero) is the received token the caller converts.
+    function _fillCapped(
+        Order calldata order,
+        bytes calldata sig,
+        uint256 fillAmountIn,
+        uint256 maxSpent,
+        address want
+    ) private returns (uint256[] memory paid, uint256 got) {
         (address spent, address received) = _fillPair(order);
+        // The MoC floats leave only through {_floatFillCapped}, which checks the
+        // refill against MoC's price (review 2026-12-01 F-2).
+        if (spent == rif || spent == usdrif) revert UnsupportedFillShape();
+        if (want != address(0) && received != want) revert UnsupportedFillShape();
         uint256 rate = fillMinRate[spent][received];
         if (rate == 0) revert FillRouteNotAllowed(spent, received);
 
@@ -431,13 +645,247 @@ contract UsdrifInventorySolver {
         uint256 spentNow = IERC20(spent).balanceOf(address(this));
         uint256 movedOut = spentBefore > spentNow ? spentBefore - spentNow : 0;
         // Checked: a net DECREASE of the received token is not a fill of this pair.
-        uint256 got = IERC20(received).balanceOf(address(this)) - receivedBefore;
+        got = IERC20(received).balanceOf(address(this)) - receivedBefore;
 
         if (movedOut > maxSpent) revert SpentAboveOperatorBound(movedOut, maxSpent);
-        uint256 cap = maxOutflowPerFill[spent];
-        if (movedOut > cap) revert OutflowCapExceeded(spent, movedOut, cap);
-        if (got * WAD < movedOut * rate) revert FillRateTooLow(got, movedOut, rate);
-        _spendWindow(spent, movedOut);
+        _chargeFill(spent, movedOut, got, rate);
+        if (received == rif) _checkRifIn(spent, movedOut, got);
+    }
+
+    /// @dev A fill that BUYS RIF from a maker pays USD₮0 for it, and the RIF must be
+    ///      worth that at MoC's price (USD₮0 at par with USDRIF): the owner's static
+    ///      {fillMinRate} cannot track a volatile asset, MoC's oracle can (the RIF
+    ///      exits through a mint at exactly that price).
+    function _checkRifIn(address spent, uint256 paid, uint256 rifGot) private view {
+        if (spent != usdt0) revert UnsupportedFillShape();
+        uint256 pACtp = mocCore.getPACtp(usdrif);
+        if (rifGot * pACtp < paid * USD_SCALE * WAD) revert BelowMocValue(rifGot, paid, pACtp);
+    }
+
+    /// @notice Sell RIF out of this contract's RIF (the proceeds of earlier
+    ///         redemptions) to a maker paying ANY token, and refill it in the same
+    ///         transaction: the maker's token is swapped to USDRIF at a whitelisted
+    ///         venue (`swap.venue == 0`: none — the maker pays USDRIF), and the USDRIF
+    ///         the fill brought in is escrowed into a MoC redemption whose `qACmin`
+    ///         must cover the RIF paid out. The RIF comes back when the queue executes.
+    ///
+    ///         The measured consideration is RIF spent against USDRIF gained: worth
+    ///         at least the RIF at MoC's `getPACtp` (the tight bound), and within the
+    ///         owner's `fillMinRate[RIF][USDRIF]` (a backstop floor), the per-call
+    ///         {maxOutflowPerFill} and the window {OutflowBudget} of RIF. It is the
+    ///         ONLY way RIF leaves in a fill: the other entries refuse RIF as the
+    ///         spent token. The swap may spend only what the fill brought in:
+    ///         its allowance is exactly that delta, and the maker's token may not
+    ///         end below where it started.
+    /// @param maxSpent The operator's bound on the RIF the fill pays (see {executeFill}).
+    /// @param qACmin   MoC's floor on the refill; at least the RIF paid out.
+    /// @param fromFunder RIF drawn from the {funder} into this contract BEFORE the
+    ///        measurement starts — the payout's shortfall when the float sits there.
+    ///        The draw is consideration-free, so it is outside the measured window on
+    ///        purpose: the fill's RIF outflow is still measured from what this
+    ///        contract then holds, against the same caps. Unused RIF stays here.
+    /// @param swap     `swap.tokenIn` must be the order's input token; `swap.amountIn`
+    ///                 is ignored (the allowance is the fill's measured input).
+    function executeFillSwapAndRedeem(
+        Order calldata order,
+        bytes calldata sig,
+        uint256 fillAmountIn,
+        uint256 maxSpent,
+        uint256 qACmin,
+        uint256 fromFunder,
+        SwapLeg calldata swap
+    ) external onlyOperator nonReentrant returns (uint256[] memory paid, uint256 opId) {
+        if (fromFunder != 0) _drawFromFunder(rif, fromFunder);
+        uint256 paidOut;
+        uint256 got;
+        (paid, paidOut, got) = _floatFillCapped(order, sig, fillAmountIn, maxSpent, swap, rif, usdrif);
+        if (qACmin < paidOut) revert RefillBelowPayout(qACmin, paidOut);
+        opId = _initiateRedemption(got, qACmin);
+    }
+
+    /// @notice The mint mirror of {executeFillSwapAndRedeem}: sell USDRIF out of
+    ///         this contract's USDRIF float (the proceeds of earlier mints, or lent by
+    ///         the {funder}) to a maker paying ANY token, and refill it in the same
+    ///         transaction: the maker's token is swapped to RIF at a whitelisted venue
+    ///         (`swap.venue == 0`: none — the maker pays RIF), and the RIF the fill
+    ///         brought in is escrowed into a MoC mint of `qTP ≥` the USDRIF paid out.
+    ///
+    ///         Measured as USDRIF spent against RIF gained: worth at least the USDRIF
+    ///         at MoC's `getPACtp`, within `fillMinRate[USDRIF][RIF]` (backstop) and
+    ///         the USDRIF caps — the same checks, mirrored, as the RIF path.
+    /// @param qTP        USDRIF the mint asks for; at least the USDRIF paid out.
+    /// @param fromFunder USDRIF drawn from the {funder} first (see {executeFillSwapAndRedeem}).
+    function executeFillSwapAndMint(
+        Order calldata order,
+        bytes calldata sig,
+        uint256 fillAmountIn,
+        uint256 maxSpent,
+        uint256 qTP,
+        uint256 fromFunder,
+        SwapLeg calldata swap
+    ) external onlyOperator nonReentrant returns (uint256[] memory paid, uint256 opId) {
+        if (fromFunder != 0) _drawFromFunder(usdrif, fromFunder);
+        uint256 paidOut;
+        uint256 got;
+        (paid, paidOut, got) = _floatFillCapped(order, sig, fillAmountIn, maxSpent, swap, usdrif, rif);
+        if (qTP < paidOut) revert RefillBelowPayout(qTP, paidOut);
+        opId = _initiateMint(qTP, got);
+    }
+
+    /// @notice Pay the {funder} back `amount` of `token` it lent
+    ///         (`type(uint256).max` = all that is owed, up to the balance). Bounded by
+    ///         {owedToFunder}, so it returns the funder's own money and nothing more —
+    ///         no window charge (it is not an outflow of the contract's value).
+    function returnToFunder(address token, uint256 amount) external onlyOperator nonReentrant {
+        address to = funder;
+        if (to == address(0)) revert NoFunder();
+        uint256 owed = owedToFunder[to][token];
+        if (amount == type(uint256).max) {
+            uint256 bal = IERC20(token).balanceOf(address(this));
+            amount = owed < bal ? owed : bal;
+        } else if (amount > owed) {
+            revert ReturnAboveLent(token, amount, owed);
+        }
+        owedToFunder[to][token] = owed - amount;
+        SafeTransferLib.safeTransfer(token, to, amount);
+        emit FunderMoved(token, amount, true);
+    }
+
+    function _drawFromFunder(address token, uint256 amount) private {
+        address from = funder;
+        if (from == address(0)) revert NoFunder();
+        owedToFunder[from][token] += amount;
+        SafeTransferLib.safeTransferFrom(token, from, address(this), amount);
+        emit FunderMoved(token, amount, false);
+    }
+
+    /// @dev The float fills' fill + swap, measured as `out` (one MoC token, paid from
+    ///      its float) spent → `target` (the other) gained: {executeFillSwapAndRedeem}
+    ///      is RIF → USDRIF, {executeFillSwapAndMint} USDRIF → RIF.
+    function _floatFillCapped(
+        Order calldata order,
+        bytes calldata sig,
+        uint256 fillAmountIn,
+        uint256 maxSpent,
+        SwapLeg calldata swap,
+        address out,
+        address target
+    ) private returns (uint256[] memory paid, uint256 movedOut, uint256 got) {
+        {
+            (address spent, address received) = _fillPair(order);
+            if (spent != out) revert UnsupportedFillShape();
+            if (swap.venue == address(0)) {
+                if (received != target) revert UnsupportedFillShape();
+            } else {
+                if (swap.tokenIn != received || received == target) revert UnsupportedFillShape();
+                if (!aggregators[swap.venue]) revert AggregatorNotAllowed();
+            }
+        }
+        uint256 rate = fillMinRate[out][target];
+        if (rate == 0) revert FillRouteNotAllowed(out, target);
+
+        uint256 outBefore = IERC20(out).balanceOf(address(this));
+        uint256 targetBefore = IERC20(target).balanceOf(address(this));
+        paid = _settleThenSwap(order, sig, fillAmountIn, swap, out);
+        // Checked: neither leg may net-increase `out` nor decrease `target`.
+        movedOut = outBefore - IERC20(out).balanceOf(address(this));
+        got = IERC20(target).balanceOf(address(this)) - targetBefore;
+        if (movedOut > maxSpent) revert SpentAboveOperatorBound(movedOut, maxSpent);
+        _chargeFill(out, movedOut, got, rate);
+        // The tight bound (review 2026-12-01 F-2): what came in must be worth what was
+        // paid at MoC's own price. `qACmin`/`qTP ≥ paid` alone is only MoC's floor on a
+        // queued op — an op that misses it just refunds the short side later.
+        uint256 pACtp = mocCore.getPACtp(usdrif);
+        if (out == rif ? got * WAD < movedOut * pACtp : got * pACtp < movedOut * WAD) {
+            revert BelowMocValue(got, movedOut, pACtp);
+        }
+    }
+
+    /// @dev The fill, then (with a venue) the swap of exactly what it brought in.
+    ///      Own frame for the stack limit.
+    function _settleThenSwap(
+        Order calldata order,
+        bytes calldata sig,
+        uint256 fillAmountIn,
+        SwapLeg calldata swap,
+        address out
+    ) private returns (uint256[] memory paid) {
+        if (swap.venue == address(0)) return _settle(order, sig, fillAmountIn, out);
+        address received = swap.tokenIn; // == the order's input token ({_floatFillCapped})
+        uint256 before = IERC20(received).balanceOf(address(this));
+        paid = _settle(order, sig, fillAmountIn, out);
+        uint256 brought = IERC20(received).balanceOf(address(this)) - before;
+        _callVenue(swap.venue, received, brought, swap.data);
+        // The swap may not reach into inventory the fill did not bring (the allowance
+        // already bounds the venue; this bounds the measured balance).
+        uint256 left = IERC20(received).balanceOf(address(this));
+        if (left < before) revert SwapAboveFillInput(brought, before + brought - left);
+    }
+
+    /// @dev {_fillCapped} with a swap in front: the measured consideration is
+    ///      `swap.tokenIn` spent (by the swap — the fill pays only the output token,
+    ///      which must differ) against `received` gained, on the owner's
+    ///      `fillMinRate[swap.tokenIn][received]`. Both the venue call and the fill
+    ///      are bracketed by the MoC queue head ({_callVenue}, {_settle}).
+    function _swapFillCapped(
+        Order calldata order,
+        bytes calldata sig,
+        uint256 fillAmountIn,
+        uint256 maxSpent,
+        SwapLeg calldata swap,
+        address want
+    ) private returns (uint256[] memory paid, uint256 got) {
+        (address out, address received) = _fillPair(order);
+        address tokenIn = swap.tokenIn;
+        // `tokenIn == out` would let the fill's own pull blur the swap's spend; the MoC
+        // floats leave only through {_floatFillCapped} (review 2026-12-01 F-2).
+        if (tokenIn == out || tokenIn == received || tokenIn == rif || tokenIn == usdrif) {
+            revert UnsupportedFillShape();
+        }
+        if (want != address(0) && received != want) revert UnsupportedFillShape();
+        if (!aggregators[swap.venue]) revert AggregatorNotAllowed();
+        uint256 rate = fillMinRate[tokenIn][received];
+        if (rate == 0) revert FillRouteNotAllowed(tokenIn, received);
+
+        uint256 inBefore = IERC20(tokenIn).balanceOf(address(this));
+        uint256 receivedBefore = IERC20(received).balanceOf(address(this));
+        paid = _swapThenSettle(order, sig, fillAmountIn, maxSpent, swap, out);
+        // Checked: neither leg may net-increase `tokenIn` nor decrease `received`.
+        uint256 spent = inBefore - IERC20(tokenIn).balanceOf(address(this));
+        got = IERC20(received).balanceOf(address(this)) - receivedBefore;
+        _chargeFill(tokenIn, spent, got, rate);
+        if (received == rif) _checkRifIn(tokenIn, spent, got);
+    }
+
+    /// @dev The swap, then the fill out of its proceeds. Own frame for the stack limit.
+    function _swapThenSettle(
+        Order calldata order,
+        bytes calldata sig,
+        uint256 fillAmountIn,
+        uint256 maxSpent,
+        SwapLeg calldata swap,
+        address out
+    ) private returns (uint256[] memory paid) {
+        uint256 outBefore = IERC20(out).balanceOf(address(this));
+        _callVenue(swap.venue, swap.tokenIn, swap.amountIn, swap.data);
+        uint256 outMid = IERC20(out).balanceOf(address(this));
+        paid = _settle(order, sig, fillAmountIn, out);
+        uint256 outAfter = IERC20(out).balanceOf(address(this));
+        // Checked: a swap that LOST output tokens is not a purchase of them.
+        uint256 swapped = outMid - outBefore;
+        uint256 paidOut = outMid - outAfter;
+        if (paidOut > swapped) revert SwapShortOfFill(swapped, paidOut);
+        if (paidOut > maxSpent) revert SpentAboveOperatorBound(paidOut, maxSpent);
+        emit SwapFilled(swap.venue, swap.tokenIn, out, swapped, paidOut);
+    }
+
+    /// @dev The owner's per-call cap, minimum rate and window budget on a fill's
+    ///      measured spend of `token` against its measured `got`.
+    function _chargeFill(address token, uint256 spent, uint256 got, uint256 rate) private {
+        uint256 cap = maxOutflowPerFill[token];
+        if (spent > cap) revert OutflowCapExceeded(token, spent, cap);
+        if (got * WAD < spent * rate) revert FillRateTooLow(got, spent, rate);
+        _spendWindow(token, spent);
     }
 
     /// @dev The settlement call itself, bracketed by the MoC queue head (see the ⚠
@@ -451,7 +899,7 @@ contract UsdrifInventorySolver {
             // Delivered by {onSettlementFill}: the core verifies each recipient's
             // balance delta, and only the named exclusive filler (this contract) may
             // run the callback — see the core's `_snapshotOutRecipients`.
-            _deliveryArmed = 2;
+            _state = 3;
             paid = settlement.fillWithCallback(
                 order,
                 sig,
@@ -460,9 +908,9 @@ contract UsdrifInventorySolver {
                 abi.encode(spent, _legRecipients(order)),
                 CallbackMode.PreDeliveryTyped
             );
-            // The callback is single-use and clears the flag itself; reset anyway so
-            // a fill that somehow returned without it leaves nothing armed.
-            _deliveryArmed = 1;
+            // The callback is single-use and disarms itself; disarm anyway so a fill
+            // that somehow returned without it leaves nothing armed.
+            _state = 2;
         } else {
             paid = settlement.fill(order, sig, fillAmountIn);
         }
@@ -484,8 +932,8 @@ contract UsdrifInventorySolver {
         bytes calldata userData
     ) external {
         if (msg.sender != EXECUTOR) revert OnlyExecutor();
-        if (_deliveryArmed != 2) revert NotArmed();
-        _deliveryArmed = 1;
+        if (_state != 3) revert NotArmed();
+        _state = 2;
         (address token, address[] memory recipients) = abi.decode(userData, (address, address[]));
         for (uint256 j; j < pricedOut.length; ++j) {
             if (pricedOut[j] != 0) SafeTransferLib.safeTransfer(token, recipients[j], pricedOut[j]);
@@ -543,9 +991,30 @@ contract UsdrifInventorySolver {
     ///         (`execCost × block.basefee`) is computed in-tx and funded from this
     ///         contract's RBTC balance (top up via `msg.value` or `receive`).
     /// @param qTP USDRIF amount to redeem; `type(uint256).max` = full balance.
-    function initiateRedemption(uint256 qTP, uint256 qACmin) external payable onlyOperator returns (uint256 opId) {
+    function initiateRedemption(uint256 qTP, uint256 qACmin)
+        external
+        payable
+        onlyOperator
+        nonReentrant
+        returns (uint256 opId)
+    {
         if (qTP == type(uint256).max) qTP = IERC20(usdrif).balanceOf(address(this));
         opId = _initiateRedemption(qTP, qACmin);
+    }
+
+    /// @notice Queue a MoC RIF→USDRIF mint to this contract (the async recycle of
+    ///         held RIF at MoC's price; exec fee as {initiateRedemption}).
+    /// @param qACmax RIF ceiling; `type(uint256).max` = full balance. MoC refunds
+    ///               what the mint does not use.
+    function initiateMint(uint256 qTP, uint256 qACmax)
+        external
+        payable
+        onlyOperator
+        nonReentrant
+        returns (uint256 opId)
+    {
+        if (qACmax == type(uint256).max) qACmax = IERC20(rif).balanceOf(address(this));
+        opId = _initiateMint(qTP, qACmax);
     }
 
     /// @notice Swap held tokens through a whitelisted venue along an
@@ -579,7 +1048,7 @@ contract UsdrifInventorySolver {
         uint256 amountIn,
         uint256 minOut,
         bytes calldata data
-    ) external payable onlyOperator returns (uint256 amountOut) {
+    ) external payable onlyOperator nonReentrant returns (uint256 amountOut) {
         if (!aggregators[aggregator]) revert AggregatorNotAllowed();
         SellRoute memory route = sellRoutes[tokenIn][tokenOut];
         if (route.minRateWad == 0) revert RouteNotAllowed(tokenIn, tokenOut);
@@ -632,9 +1101,17 @@ contract UsdrifInventorySolver {
         if (mocQueue.firstOperId() != queueHead) revert QueueMovedDuringMeasurement();
     }
 
+    function _initiateMint(uint256 qTP, uint256 qACmax) internal returns (uint256 opId) {
+        uint256 fee = mocQueue.getExecFee(OPER_MINT_TP);
+        // RIF (≤ qACmax) is pulled under the constructor's standing approval; the
+        // USDRIF and any unused RIF come back to this contract.
+        opId = mocCore.mintTP{value: fee}(usdrif, qTP, qACmax, address(this), address(0));
+        emit MintInitiated(opId, qTP, qACmax, fee);
+    }
+
     function _initiateRedemption(uint256 qTP, uint256 qACmin) internal returns (uint256 opId) {
         uint256 fee = mocQueue.getExecFee(OPER_REDEEM_TP);
-        SafeTransferLib.forceApprove(usdrif, address(mocCore), qTP);
+        // USDRIF is pulled under the constructor's standing approval.
         // recipient == address(this) (MoC requires recipient == msg.sender);
         // vendor 0 = no vendor markup.
         opId = mocCore.redeemTP{value: fee}(usdrif, qTP, qACmin, address(this), address(0));
@@ -707,6 +1184,12 @@ contract UsdrifInventorySolver {
     /// @notice The per-window outflow ceiling for `token` — see {OutflowBudget}.
     function outflowLimit(address token) external view returns (uint256) {
         return outflowBudget[token].limit;
+    }
+
+    /// @notice Set (or, with `address(0)`, clear) the {funder}.
+    function setFunder(address funder_) external onlyOwner {
+        funder = funder_;
+        emit FunderSet(funder_);
     }
 
     function setOperator(address operator, bool allowed) external onlyOwner {

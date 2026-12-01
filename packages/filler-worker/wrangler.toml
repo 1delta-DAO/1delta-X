@@ -92,6 +92,11 @@ AGGREGATOR_SOLVER = "0x5987A4AFE1b680DAC657506B69C56b06FFe86cD1"
 # (signed before the switch): v2, until its last such order expires (market ≤ 5 min,
 # limit ≤ 7 days after 2026-10-15). Remove it then, and sweep v2 with --all.
 AGGREGATOR_SOLVER_LEGACY = "0x48dbdC43507767BD51ec0AF2cb9bfa5E35B332F1"
+# The RootstockInventorySolver (task 32, deployed 2026-12-01): the REDEEM strategy fills
+# RIF/USDRIF pairs with a MoC redeem or mint in the fill tx when that beats the other routes.
+# This EOA is its operator and funder. Empty = strategy off. (Replaced the line
+# REDEEM_MIN_USDRIF = "1000", its code default, to stay under the 128-binding cap.)
+REDEEM_SOLVER = "0x8EbfD8ee6736B5797D77b1B5B22EBe7B668e2743"
 # The NativeBalance view (task 30) — the SDK's chain-30 constant, pinned here too. The
 # route checks it against the solver's nativeDelivery() at start-up.
 NATIVE_BALANCE = "0xA45ec37619C9F9B2f9d54692d578D1b1246c854c"
@@ -182,7 +187,6 @@ INVENTORY_MIN_PROFIT_USDT0 = "0.02"
 HOURLY_USDT0 = "2000"
 HOURLY_USDRIF = "2000"
 USDRIF_RESERVE = "0"
-REDEEM_MIN_USDRIF = "1000"   # batch size: one redeem+sell (~450k gas ≈ $1) per 1000 USDRIF
 REDEEM_SLIPPAGE_BPS = "50"
 # 2026-10-14: the RIF in the wallet is now INVENTORY for the RIF rail — never auto-sold.
 # (200 sold any RIF ≥ 200; a huge threshold keeps the old redeem→sell exit off.)

@@ -25,6 +25,8 @@ export default defineConfig({
                 LENS: "0x3333333333333333333333333333333333333333",
                 AGGREGATOR_SOLVER: "0x00000000000000000000000000000000000050a1",
                 INVENTORY_ENABLED: "0",
+                // wrangler.toml names the live redeem solver; the offline suite runs without it.
+                REDEEM_SOLVER: "",
                 SUSHI_ENABLED: "0",
                 DRY_RUN: "0",
                 RPC_URL: "http://rpc.invalid",

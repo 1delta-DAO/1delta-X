@@ -506,7 +506,7 @@ export interface Config {
   route?: RouteConfig;
   /**
    * The REDEEM strategy (task 32 Part 1, ./redeem.ts): USDRIF → USD₮0 maker orders filled
-   * by `UsdrifInventorySolver.executeFillAndRedeem` — the payout from the solver's USD₮0
+   * by `RootstockInventorySolver.executeFillAndRedeem` — the payout from the solver's USD₮0
    * float and MoC's `redeemTP` of the received USDRIF in ONE tx. Set when `REDEEM_SOLVER`
    * names the deployed solver; unset (the default) = the strategy is off and nothing else
    * changes.
@@ -542,7 +542,7 @@ export interface Config {
  * string binding to {@link loadConfig}).
  */
 export interface RedeemConfig {
-  /** The deployed `UsdrifInventorySolver` (`REDEEM_SOLVER`); this EOA must be its operator. */
+  /** The deployed `RootstockInventorySolver` (`REDEEM_SOLVER`); this EOA must be its operator. */
   solver: Address;
   /**
    * The TOTAL subsidy budget, USD₮0 units (`REDEMPTION_SUBSIDY_USD`, default 250): what the
@@ -556,11 +556,66 @@ export interface RedeemConfig {
   /**
    * The fill's gas before any receipt of the shape is learned (`REDEEM_GAS_ESTIMATE`,
    * default 470k): the live-fork suite measured 414–425k EXECUTION gas
-   * (UsdrifInventorySolverLive.fork.t.sol), + 21k intrinsic + ~9k calldata, rounded up.
+   * (RootstockInventorySolverLive.fork.t.sol), + 21k intrinsic + ~9k calldata, rounded up.
    */
   gasEstimate: bigint;
   /** Slippage on `qACmin` beyond the 0.2 % MoC fee: `REDEEM_SLIPPAGE_BPS`, shared with the rebalancer. */
   slippageBps: bigint;
+  /**
+   * USDRIF → X sells paid by a SWAP-FUNDED fill (`executeSwapFillAndRedeem`): the solver
+   * buys exactly the payout with USD₮0 on one Oku pool (`fee`) in the fill tx. Each X needs
+   * its Settlement grant on the solver (the deploy script sets WRBTC and RIF).
+   * `REDEEM_SWAP_OUT` = `token:fee,…`; default WRBTC:3000,RIF:3000; empty = off.
+   */
+  swapOut: Array<{ token: Address; fee: number }>;
+  /**
+   * RIF BUYS paid out of the solver's RIF float, refilled in the same tx
+   * (`executeFillSwapAndRedeem`): the maker's USDRIF — or USD₮0 swapped to USDRIF on the
+   * 0.05 % pool — is redeemed for at least the RIF paid. `REDEEM_RIF_FILL=0` = off.
+   */
+  rifFill: boolean;
+  /**
+   * Gas of a swap-funded / RIF-float fill before receipts are learned
+   * (`REDEEM_SWAP_GAS_ESTIMATE` 640k, `REDEEM_RIF_GAS_ESTIMATE` 560k): the live fork
+   * measured 541–586k / 397–525k EXECUTION gas, + intrinsic + calldata, rounded up.
+   */
+  swapGasEstimate: bigint;
+  rifGasEstimate: bigint;
+  /**
+   * `REDEEM_RIF_SLIPPAGE_BPS` (default 20): the haircut of a RIF-float fill — on the
+   * USD₮0 → USDRIF swap's minimum and on `qACmin` — and of a swap-funded fill's
+   * `amountInMaximum`. Small on purpose: on the RIF path the payout must stay under
+   * `qACmin`, so every bps here is the maker's; a redemption that misses it only fails
+   * and refunds the USDRIF to the solver.
+   */
+  rifSlippageBps: bigint;
+  /**
+   * MINT-BACKED fills (`REDEEM_MINT_FILL`, default on), the mirror of the two above: a RIF
+   * SELL paid in USD₮0 (`executeFillAndMint`) or in a `REDEEM_SWAP_OUT` token bought with
+   * USD₮0 (`executeSwapFillAndMint`), the maker's RIF minted to USDRIF in the fill tx; and a
+   * USDRIF BUY paid out of the solver's USDRIF float, refilled by minting the maker's RIF —
+   * or USD₮0 swapped to RIF on the RIF/USD₮0 pool — in the same tx (`executeFillSwapAndMint`).
+   */
+  mintFill: boolean;
+  /**
+   * Gas of a mint-backed fill with no swap before receipts are learned
+   * (`REDEEM_MINT_GAS_ESTIMATE`, default 500k): the live fork measured 400–442k EXECUTION
+   * gas; the swap variants use REDEEM_SWAP_GAS_ESTIMATE (537–580k measured).
+   */
+  mintGasEstimate: bigint;
+}
+
+/** `REDEEM_SWAP_OUT`: `token:fee` pairs (fee = the USD₮0/token Oku pool tier). */
+function parseSwapOut(raw: string): Array<{ token: Address; fee: number }> {
+  return raw
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((e) => {
+      const [t, fee] = e.split(":");
+      if (!t || !isAddress(t, { strict: false })) throw new Error(`REDEEM_SWAP_OUT: not an address: ${t}`);
+      return { token: getAddress(t), fee: parseFee(fee ?? "", "REDEEM_SWAP_OUT") };
+    });
 }
 
 /** `REDEEM_SOLVER` set ⇒ the redeem strategy; `REDEEM_ENABLED=0` keeps it configured but off. */
@@ -573,6 +628,13 @@ function loadRedeem(env: Env): RedeemConfig | undefined {
     minFillUsd6: fixed(env, "REDEEM_MIN_FILL_USD", "5", USDT0_DECIMALS),
     gasEstimate: posInt(env, "REDEEM_GAS_ESTIMATE", 470_000),
     slippageBps: bps(env, "REDEEM_SLIPPAGE_BPS", 50),
+    swapOut: parseSwapOut(env.REDEEM_SWAP_OUT ?? `${ROOTSTOCK.wrbtc}:3000,${ROOTSTOCK.rif}:3000`),
+    rifFill: flag(env, "REDEEM_RIF_FILL", true),
+    swapGasEstimate: posInt(env, "REDEEM_SWAP_GAS_ESTIMATE", 640_000),
+    rifGasEstimate: posInt(env, "REDEEM_RIF_GAS_ESTIMATE", 560_000),
+    rifSlippageBps: bps(env, "REDEEM_RIF_SLIPPAGE_BPS", 20),
+    mintFill: flag(env, "REDEEM_MINT_FILL", true),
+    mintGasEstimate: posInt(env, "REDEEM_MINT_GAS_ESTIMATE", 500_000),
   };
 }
 

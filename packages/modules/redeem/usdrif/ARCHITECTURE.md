@@ -162,7 +162,7 @@ interfaces for them.
 - `MocQueue.execute(...)` is restricted to the multi-collateral guard; the fork
   tests impersonate it. ⚠ The GUARD's own `execute()` is **permissionless**
   (`MocMultiCollateralGuard.execute()`), so ANYONE can drain the queue at any time —
-  including inside another contract's call. That is why `UsdrifInventorySolver`
+  including inside another contract's call. That is why `RootstockInventorySolver`
   brackets every measured window with `MocQueue.firstOperId()` and reverts
   `QueueMovedDuringMeasurement` (2026-09-30 RIF-1 / RIF-2; SECURITY.md M-8). Ops execute strictly FIFO, so `opId < firstOperId()` proves the
   op was **dequeued** — good enough for off-chain tracking, but a dequeued op may

@@ -6,9 +6,10 @@
  *
  *   redemption     the redeem strategy: `executeFillAndRedeem`, MoC `redeemTP` in the
  *                  fill tx (on chain: the solver's `RedemptionInitiated` in the receipt)
- *   mint           a fill whose USDRIF was minted in the fill tx (a `mintTP` enqueue by
- *                  our own address in the receipt). No strategy does this today; the
- *                  label is reserved so the report can say so
+ *   mint           the redeem strategy's mint-backed entries (`executeFillAndMint`,
+ *                  `executeSwapFillAndMint`, `executeFillSwapAndMint`): MoC `mintTP` in
+ *                  the fill tx (on chain: the solver's `MintInitiated`, or any `mintTP`
+ *                  enqueue by our own address, in the receipt)
  *   dex            the route strategy: an AggregatorFillSolver routed it (on chain: the
  *                  `OrderFilled` solver is one of ours)
  *   spot           the operator EOA's spot reserve: `fillUpTo` from the wallet, a ticket of
@@ -26,7 +27,7 @@ export interface FillFacts {
   by: "redeem" | "route" | "eoa" | "external";
   /** The fill tx enqueued a MoC redemption of the USDRIF it received (report) / was sent by the redeem strategy. */
   redeemed?: boolean;
-  /** The fill tx enqueued a MoC mint (report only). */
+  /** The fill tx enqueued a MoC mint (the report; the filler stamps its mint fills itself). */
   minted?: boolean;
   /** USD₮0 notional of the fill, 6 dec (the EOA's spot / inventory split). */
   usd6?: bigint;
@@ -37,8 +38,8 @@ export interface FillFacts {
 }
 
 export function fillRoute(f: FillFacts): FillRoute {
-  if (f.by === "redeem" || f.redeemed) return "redemption";
   if (f.minted) return "mint";
+  if (f.by === "redeem" || f.redeemed) return "redemption";
   if (f.by === "route") return "dex";
   if (f.by === "external") return "external";
   if (f.spot !== undefined) return f.spot ? "spot" : "inventory-eoa";

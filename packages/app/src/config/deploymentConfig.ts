@@ -24,7 +24,7 @@ import { getAddress, isAddress, zeroAddress, type Address } from "viem";
  * Optionally, `"marketSolvers": {"<marketId>": "0x…" | "pull"}` overrides that
  * per market:
  *  - an address names a different delta-verify `exclusiveFiller` — e.g. the
- *    `UsdrifInventorySolver` for the inventory-served `rsk-30-usdrif-usd0`
+ *    `RootstockInventorySolver` for the inventory-served `rsk-30-usdrif-usd0`
  *    market (audit 2026-09-30 APP-RIF4);
  *  - the literal `"pull"` means orders on that market use plain pull delivery
  *    and name NO filler (`exclusiveFiller = 0`, no delta-verify bit), so a plain

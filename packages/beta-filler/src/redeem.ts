@@ -1,7 +1,24 @@
 import { isFillOnce, packOrder, type Order } from "@1delta-x/sdk";
-import { decodeEventLog, decodeFunctionResult, encodeFunctionData, type Address, type Hex } from "viem";
+import { decodeEventLog, decodeFunctionResult, encodeFunctionData, erc20Abi, zeroAddress, type Address, type Hex } from "viem";
 
-import { balanceOf, MOC_QUEUE_ABI, mocRedeemBlocker, OPER_REDEEM_TP, previewBump, previewFill, rifForUsdrif, USDRIF_SOLVER_ABI, type Chain } from "./chain";
+import {
+  allowanceFrom,
+  balanceOf,
+  MOC_QUEUE_ABI,
+  mocMintBlocker,
+  mocPACtp,
+  mocRedeemBlocker,
+  OPER_MINT_TP,
+  OPER_REDEEM_TP,
+  previewBump,
+  previewFill,
+  quoteSingle,
+  quoteSingleOut,
+  rifForUsdrif,
+  SWAP_ROUTER02_ABI,
+  INVENTORY_SOLVER_ABI,
+  type Chain,
+} from "./chain";
 import { MOC_FEE_BPS, type Config, type RedeemConfig } from "./config";
 import type { FillOutcome } from "./filler";
 import { gasShape, type GasRatios } from "./gasRatio";
@@ -14,7 +31,7 @@ import { sanitize } from "./sanitize";
 
 /**
  * THE REDEEM STRATEGY (task 32 Part 1, B.1–B.7): a maker who SELLS USDRIF for USD₮0 is
- * filled by `UsdrifInventorySolver.executeFillAndRedeem` (packages/solvers/src/inventory),
+ * filled by `RootstockInventorySolver.executeFillAndRedeem` (packages/solvers/src/inventory),
  * sent by this operator EOA: the solver pays the maker out of its own USD₮0 float and, in
  * the SAME transaction, hands the whole USDRIF it received to MoC's `redeemTP` — the fill
  * is "redemption-backed" (grant thread #43). The RIF lands on the solver ~3–6 blocks later.
@@ -49,16 +66,83 @@ import { sanitize } from "./sanitize";
  * `RedemptionInitiated` opId is read from each fill's receipt, and an op is done once the
  * FIFO queue head has passed it. Nothing here waits on one — the next fill may go at once.
  *
- * THE RIF stays on the solver (task 32 B.4, option (a)): the operator moves it to the EOA,
- * where the RIF band and the rail use it, with the solver's owner-only `withdraw`
- * ({@link RedeemFiller.withdrawRifCall}); never sold on a DEX. The RIF band counts the
- * solver's RIF and USD₮0 meanwhile (chain.ts `walletMix`).
+ * THREE PAIRS, three solver entries (2026-11-26; {@link RedeemKind}):
+ *  • USDRIF → USD₮0 — `executeFillAndRedeem`: paid from the USD₮0 float (the above).
+ *  • USDRIF → X (WRBTC, RIF, … `REDEEM_SWAP_OUT`) — `executeSwapFillAndRedeem`: the solver
+ *    buys EXACTLY the payout with USD₮0 on one Oku pool in the fill tx, then redeems. The
+ *    same price rule, in X: never above the best other route's X for that USDRIF, and the
+ *    swap's USD₮0 never above par (the contract's `fillMinRate` refuses more). A USDRIF →
+ *    RIF sell takes the RIF float below first when it can (cheaper: no swap).
+ *  • USDRIF / USD₮0 → RIF (`REDEEM_RIF_FILL`) — `executeFillSwapAndRedeem`: a RIF BUY paid
+ *    out of the solver's RIF float, refilled in the SAME tx: the maker's USD₮0 is swapped to
+ *    USDRIF on the 0.05 % pool (USDRIF needs no swap) and redeemed with `qACmin` ≥ the RIF
+ *    paid — the contract refuses less. The maker's ask must fit under that refill; the
+ *    subsidy only ever covers gas + exec fee net of the margin, never RIF beyond it.
+ *
+ * THE RIF FLOAT is shared between the solver and its owner-set FUNDER (the deploy sets this
+ * operator EOA; {@link RedeemFiller.funderRif}): the redemptions deliver RIF to the solver,
+ * a RIF fill draws whatever the solver lacks from the funder in the same tx (under the
+ * EOA's allowance — `approve-solver-rif` grants it once), and `withdraw-solver-rif` pays
+ * the EOA back what it lent with the operator's `returnToFunder` — no owner tx either way.
+ * Only the LOAN comes back that way (the funder is the operator's own hot key, so the
+ * contract caps it at `owedToFunder`); RIF the redemptions earned beyond it stays on the
+ * solver for later RIF buys, or leaves with the owner's `withdraw`. Nothing moves on its
+ * own, and the RIF is never sold on a DEX. On the EOA the draw leaves its SPOT reserve's RIF target untouched.
+ * The RIF band counts the solver's RIF and USD₮0 meanwhile (chain.ts `walletMix`).
+ *
+ * THE MINT MIRROR (`REDEEM_MINT_FILL`, 2026-12-01): every pair above has its MoC mint twin,
+ * so a fill touching RIF or USDRIF converts through MoC in its own tx whichever way it goes:
+ *  • RIF → USD₮0 / X — `executeFillAndMint` / `executeSwapFillAndMint`: the maker SELLS RIF;
+ *    paid from the USD₮0 float (or X bought with it), the RIF minted to USDRIF at MoC's
+ *    price. The price rule of the USDRIF sells, with the RIF's MoC value as "par" (the
+ *    contract refuses to pay more USD₮0 than that).
+ *  • RIF / USD₮0 → USDRIF — `executeFillSwapAndMint`: a USDRIF BUY paid out of the solver's
+ *    USDRIF float (the mints' proceeds, plus what the funder lends), refilled in the same tx
+ *    by minting the maker's RIF — or USD₮0 swapped to RIF on the RIF/USD₮0 pool — for at
+ *    least the USDRIF paid. The mirror of the RIF buys, priced the same way.
+ * The USDRIF float therefore grows from RIF sells and drains into USDRIF buys; a redemption
+ * escrows only the USDRIF its own fill brought in, never the float.
  */
 
 const lc = (a: string) => a.toLowerCase();
 const GAS_LIMIT_PCT = 125n;
 /** Prefix of every reason this strategy gives for an order of its pair it did not take. */
 export const NOT_REDEMPTION_BACKED = "not redemption-backed";
+
+/** Which solver entry fills a pair (see the header). */
+export type RedeemKind =
+  | { kind: "usdt0" }
+  | { kind: "swapOut"; out: Address; fee: number }
+  /** `via` = the USD₮0/USDRIF pool tier when the maker pays USD₮0; unset = the maker pays USDRIF. */
+  | { kind: "rifOut"; via?: number }
+  /** The maker SELLS RIF for USD₮0, or (`out`) for a token bought with USD₮0 on its pool; the RIF is minted. */
+  | { kind: "rifIn"; out?: { token: Address; fee: number } }
+  /** USDRIF out of the float; `via` = the RIF/USD₮0 pool tier when the maker pays USD₮0, unset = the maker pays RIF. */
+  | { kind: "usdrifOut"; via?: number };
+
+type MintFn = "executeFillAndMint" | "executeSwapFillAndMint" | "executeFillSwapAndMint";
+
+/** One fill, ready to simulate and send — whichever entry it uses. */
+interface FillPlan {
+  fn: "executeFillAndRedeem" | "executeSwapFillAndRedeem" | "executeFillSwapAndRedeem" | MintFn;
+  data: Hex;
+  fillAmount: bigint;
+  paid: bigint;
+  payToken: Address;
+  received: bigint;
+  recvToken: Address;
+  /** The payout's cost to the solver, USD₮0 units, and the USDRIF redeemed: the subsidy's two sides. */
+  spendUsd6: bigint;
+  /** The cost follows the simulated payout (true), or is the swap's quote (false). */
+  spendScales: boolean;
+  redeemedUsdrif: bigint;
+  qACmin: bigint;
+  /** Mint-backed fills: the `qTP` the MoC mint is sent for (then `qACmin` is 0). */
+  qTP?: bigint;
+  shape: string;
+  tag: string;
+  execFee: bigint;
+}
 
 /** The strategy's durable state (in {@link FillerState.redeem}). Amounts are decimal strings. */
 export interface RedeemState {
@@ -69,11 +153,14 @@ export interface RedeemState {
   /** Redemption-backed fills mined, and the USDRIF they redeemed. */
   fills?: number;
   volumeUsdrif?: string;
+  /** Mint-backed fills mined, and the USDRIF value (at MoC's price) of the RIF they minted. */
+  mintFills?: number;
+  mintVolumeUsdrif?: string;
   /** USDRIF → USD₮0 fills mined by ANOTHER strategy (not redemption-backed), and their USDRIF. */
   otherFills?: number;
   otherVolumeUsdrif?: string;
   /** The solver's queued MoC ops, oldest first. */
-  ops?: Array<{ opId: string; tx: string; qTP: string; qACmin: string; at: number }>;
+  ops?: Array<{ opId: string; tx: string; qTP: string; qACmin: string; at: number; mint?: true }>;
   /** Ops seen executed (the queue head passed them). */
   opsDone?: number;
 }
@@ -89,6 +176,9 @@ export interface SolverFloats {
   maxFill: bigint;
   /** MoC's exec fee for one redemption now (`getExecFee(4)`), wei. */
   execFee: bigint;
+  /** The funder's RIF a fill may draw on, and whether it has approved the solver. */
+  funderRif: bigint;
+  funderApproved: boolean;
   /** USD₮0 below one max fill / RBTC below {@link LOW_RBTC_OPS} ops (B.7). */
   lowUsdt0: boolean;
   lowRbtc: boolean;
@@ -136,9 +226,43 @@ export class RedeemFiller {
     return this.rc.solver;
   }
 
-  /** The pair: the maker pays USDRIF and receives USD₮0. */
+  /** Which solver entry fills `tokenIn → tokenOut` (the maker pays `tokenIn`), or `undefined`. */
+  kindOfPair(tokenIn: Address, tokenOut: Address): RedeemKind | undefined {
+    const t = this.cfg.tokens;
+    const tin = lc(tokenIn);
+    const tout = lc(tokenOut);
+    if (tin === lc(t.usdrif)) {
+      if (tout === lc(t.usdt0)) return { kind: "usdt0" };
+      if (tout === lc(t.rif) && this.rc.rifFill) return { kind: "rifOut" };
+      const s = this.rc.swapOut.find((x) => lc(x.token) === tout);
+      return s ? { kind: "swapOut", out: s.token, fee: s.fee } : undefined;
+    }
+    if (tin === lc(t.usdt0) && tout === lc(t.rif) && this.rc.rifFill) return { kind: "rifOut", via: this.cfg.uniswap.usdrifUsdt0Fee };
+    if (!this.rc.mintFill) return undefined;
+    if (tin === lc(t.rif)) {
+      if (tout === lc(t.usdt0)) return { kind: "rifIn" };
+      if (tout === lc(t.usdrif)) return { kind: "usdrifOut" };
+      const s = this.rc.swapOut.find((x) => lc(x.token) === tout);
+      return s ? { kind: "rifIn", out: { token: s.token, fee: s.fee } } : undefined;
+    }
+    if (tin === lc(t.usdt0) && tout === lc(t.usdrif)) return { kind: "usdrifOut", via: this.cfg.uniswap.rifUsdt0Fee };
+    return undefined;
+  }
+
+  kindOf(order: Order): RedeemKind | undefined {
+    if (order.legsIn.length !== 1 || order.legsOut.length !== 1) return undefined;
+    return this.kindOfPair(order.legsIn[0]!.token, order.legsOut[0]!.token);
+  }
+
+  /** One of the strategy's pairs ({@link kindOf}). */
   isPair(order: Order): boolean {
-    return order.legsIn.length === 1 && order.legsOut.length === 1 && lc(order.legsIn[0]!.token) === lc(this.cfg.tokens.usdrif) && lc(order.legsOut[0]!.token) === lc(this.cfg.tokens.usdt0);
+    return this.kindOf(order) !== undefined;
+  }
+
+  /** The swap-funded entry for a USDRIF → `out` sell, when `REDEEM_SWAP_OUT` lists it. */
+  private swapKind(out: Address): RedeemKind | undefined {
+    const s = this.rc.swapOut.find((x) => lc(x.token) === lc(out));
+    return s ? { kind: "swapOut", out: s.token, fee: s.fee } : undefined;
   }
 
   // ── subsidy ledger ─────────────────────────────────────────────────────────
@@ -174,7 +298,7 @@ export class RedeemFiller {
   classify(entry: BookEntry): Verdict<{}> & { pair: boolean } {
     const order = entry.announce.order;
     const pair = this.isPair(order);
-    if (!pair) return { ok: false, pair, reason: "redeem: not USDRIF → USD₮0" };
+    if (!pair) return { ok: false, pair, reason: "redeem: not a redeemable pair (USDRIF / RIF → USD₮0 / swap-out token, or → RIF / USDRIF)" };
     const shape = plainShape(order, { hasPermitBatch: !!entry.announce.permitBatch, sigless: !!entry.announce.sigless });
     if (!shape.ok) return { ok: false, pair, reason: shape.reason };
     // A DIRECT order is filled only by the filler it names (Core F30): ours, or not at all.
@@ -247,35 +371,40 @@ export class RedeemFiller {
   }
 
   /** The solver's capacity reads, in one round. */
-  private async capacity(): Promise<{ bal: bigint; rbtc: bigint; maxFill: bigint; window: bigint; execFee: bigint }> {
+  /** The solver's capacity to pay `token` (default USD₮0): balance, per-fill cap, window left; + RBTC and the exec fee. */
+  private async capacity(token: Address = this.cfg.tokens.usdt0, oper: number = OPER_REDEEM_TP): Promise<{ bal: bigint; rbtc: bigint; maxFill: bigint; window: bigint; execFee: bigint }> {
     const { cfg, chain } = this;
     const s = this.solver;
     const [bal, rbtc, maxFill, budget, execFee] = await Promise.all([
-      balanceOf(chain, cfg.tokens.usdt0, s),
+      balanceOf(chain, token, s),
       chain.pub.getBalance({ address: s }),
-      chain.pub.readContract({ address: s, abi: USDRIF_SOLVER_ABI, functionName: "maxOutflowPerFill", args: [cfg.tokens.usdt0] }),
-      chain.pub.readContract({ address: s, abi: USDRIF_SOLVER_ABI, functionName: "outflowBudget", args: [cfg.tokens.usdt0] }),
-      chain.pub.readContract({ address: cfg.moc.queue, abi: MOC_QUEUE_ABI, functionName: "getExecFee", args: [OPER_REDEEM_TP] }),
+      chain.pub.readContract({ address: s, abi: INVENTORY_SOLVER_ABI, functionName: "maxOutflowPerFill", args: [token] }),
+      chain.pub.readContract({ address: s, abi: INVENTORY_SOLVER_ABI, functionName: "outflowBudget", args: [token] }),
+      chain.pub.readContract({ address: cfg.moc.queue, abi: MOC_QUEUE_ABI, functionName: "getExecFee", args: [oper] }),
     ]);
     const [start, used, limit] = budget as readonly [bigint, bigint, bigint];
     return { bal, rbtc, maxFill, window: RedeemFiller.windowLeft({ start, used, limit }, BigInt(Math.floor(Date.now() / 1000))), execFee };
   }
 
-  /** The gas a redeem fill is priced at: the learned estimate for the shape, else REDEEM_GAS_ESTIMATE, × r. */
-  private pricedGas(shape: string): bigint {
+  /** The gas a redeem fill is priced at: the learned estimate for the shape, else `base` (REDEEM_GAS_ESTIMATE), × r. */
+  private pricedGas(shape: string, base: bigint = this.rc.gasEstimate): bigint {
     const learned = this.gasRatios.typicalEstimate(shape);
-    return this.gasRatios.priced(shape, learned !== undefined && learned > this.rc.gasEstimate ? learned : this.rc.gasEstimate);
+    return this.gasRatios.priced(shape, learned !== undefined && learned > base ? learned : base);
   }
 
-  private shape(): string {
-    return gasShape("redeem", "pull", this.cfg.tokens.usdrif, this.cfg.tokens.usdt0, this.solver);
+  private shape(payToken: Address = this.cfg.tokens.usdt0, recvToken: Address = this.cfg.tokens.usdrif): string {
+    return gasShape("redeem", "pull", recvToken, payToken, this.solver);
+  }
+
+  /** `qACmin` for `rif` RIF: less the MoC fee and `slippageBps`. */
+  private static floorRif(rif: bigint, slippageBps: bigint): bigint {
+    return (rif * (10_000n - MOC_FEE_BPS - slippageBps)) / 10_000n;
   }
 
   private async tryFill(entry: BookEntry): Promise<FillOutcome> {
-    const { cfg, chain, rc } = this;
+    const { chain } = this;
     const { orderHash } = entry;
     const order = entry.announce.order;
-    const t = cfg.tokens;
 
     const gasPrice = await chain.pub.getGasPrice();
     const priceErr = this.guard.checkGasPrice(gasPrice);
@@ -285,13 +414,43 @@ export class RedeemFiller {
     const once = fillOnceBlocker(order, fillable);
     if (once) return this.fallback(orderHash, once, true);
 
+    const k = this.kindOf(order)!;
+    const plan =
+      k.kind === "usdt0"
+        ? await this.planUsdt0(entry, fillable, gasPrice)
+        : k.kind === "swapOut"
+          ? await this.planSwap(entry, k, fillable, gasPrice)
+          : k.kind === "rifOut"
+            ? await this.planRif(entry, k, fillable, gasPrice)
+            : k.kind === "rifIn"
+              ? await this.planRifIn(entry, k, fillable, gasPrice)
+              : await this.planUsdrifOut(entry, k, fillable, gasPrice);
+    if (!("fn" in plan)) return plan;
+    return this.send(entry, plan, gasPrice);
+  }
+
+  /** Size a fill to `capPaid` of the pay token, or say why not. `paidFull` = the payout at `fillable`. */
+  private sizeFill(orderHash: Hex, order: Order, fillable: bigint, paidFull: bigint, capPaid: bigint, why: string, maxFill: bigint): bigint | FillOutcome {
+    const fillAmount = capFillAmount(fillable, paidFull, capPaid);
+    if (fillAmount !== fillable && isFillOnce(order)) return this.fallback(orderHash, `fill-once order: the whole order (pay ${paidFull}) exceeds the solver's capacity (${why})`, maxFill < paidFull);
+    if (fillAmount === 0n) return this.fallback(orderHash, `solver capacity exhausted (${why})`);
+    return fillAmount;
+  }
+
+  /** USDRIF → USD₮0: paid from the USD₮0 float (`executeFillAndRedeem`). */
+  private async planUsdt0(entry: BookEntry, fillable: bigint, gasPrice: bigint): Promise<FillPlan | FillOutcome> {
+    const { cfg, chain, rc } = this;
+    const { orderHash } = entry;
+    const order = entry.announce.order;
+    const t = cfg.tokens;
+
     // 1. Size: the solver's float, its on-chain per-fill cap and window budget.
     const cap = await this.capacity();
     let pv = await previewFill(chain, cfg.lens, order, fillable, this.solver, gasPrice);
     const paidFull = pv.paid[0] ?? 0n;
     const capPaid = [cap.bal, cap.maxFill, cap.window].reduce((a, b) => (a < b ? a : b));
-    let fillAmount = capFillAmount(fillable, paidFull, capPaid);
     const why = `float ${fmtUnits(cap.bal, 6)}, per-fill cap ${fmtUnits(cap.maxFill, 6)}, window left ${fmtUnits(cap.window, 6)} USD₮0`;
+    let fillAmount = capFillAmount(fillable, paidFull, capPaid);
     if (fillAmount !== fillable && isFillOnce(order)) return this.fallback(orderHash, `fill-once order: the whole order (pay ${fmtUnits(paidFull, 6)}) exceeds the solver's capacity (${why})`, cap.maxFill < paidFull);
     if (fillAmount === 0n) return this.fallback(orderHash, `solver capacity exhausted (${why})`);
     if (fillAmount !== fillable) pv = await previewFill(chain, cfg.lens, order, fillAmount, this.solver, gasPrice);
@@ -318,50 +477,389 @@ export class RedeemFiller {
 
     // 4. The subsidy at the pre-simulation gas.
     const shape = this.shape();
-    const costAt = async (units: bigint) => this.deps.rbtcToUsd6(gasPrice * units + cap.execFee);
-    const preCost = await costAt(this.pricedGas(shape));
-    if (preCost === undefined) return this.fallback(orderHash, "cannot price gas in USD₮0");
-    const preSubsidy = RedeemFiller.subsidyOf(paid, received, preCost);
-    if (preSubsidy > this.subsidyLeftUsd6()) return this.fallback(orderHash, `subsidy budget spent (${fmtUnits(this.subsidySpentUsd6, 6)} of ${fmtUnits(rc.subsidyUsd6, 6)} USD; this fill needs ${fmtUnits(preSubsidy, 6)})`);
+    const pre = await this.preSubsidy(orderHash, shape, rc.gasEstimate, gasPrice, cap.execFee, paid, received);
+    if (pre) return pre;
 
     // 5. qACmin at MoC's EXECUTION price, less its fee and the slippage allowance.
-    const qACmin = (rifOut * (10_000n - MOC_FEE_BPS - rc.slippageBps)) / 10_000n;
-    const data = encodeFunctionData({ abi: USDRIF_SOLVER_ABI, functionName: "executeFillAndRedeem", args: [packOrder(order) as never, entry.announce.sig, fillAmount, paid, qACmin] });
+    const qACmin = RedeemFiller.floorRif(rifOut, rc.slippageBps);
+    const data = encodeFunctionData({ abi: INVENTORY_SOLVER_ABI, functionName: "executeFillAndRedeem", args: [packOrder(order) as never, entry.announce.sig, fillAmount, paid, qACmin] });
+    const tag = `redeem ${orderHash} pay ${fmtUnits(paid, 6)} USD₮0 for ${fmtUnits(received, 18)} USDRIF → redeemTP ≥${fmtUnits(qACmin, 18)} RIF (alt ${alt !== undefined ? fmtUnits(alt, 6) : "none"})${this.premium(order)}`;
+    return { fn: "executeFillAndRedeem", data, fillAmount, paid, payToken: t.usdt0, received, recvToken: t.usdrif, spendUsd6: paid, spendScales: true, redeemedUsdrif: received, qACmin, shape, tag, execFee: cap.execFee };
+  }
+
+  /**
+   * USDRIF → X: the payout bought with USD₮0 in the fill tx (`executeSwapFillAndRedeem`,
+   * exact output on one Oku pool, `amountInMaximum` = the quote + REDEEM_RIF_SLIPPAGE_BPS).
+   */
+  private async planSwap(entry: BookEntry, k: Extract<RedeemKind, { kind: "swapOut" }>, fillable: bigint, gasPrice: bigint): Promise<FillPlan | FillOutcome> {
+    const { cfg, chain, rc } = this;
+    const { orderHash } = entry;
+    const order = entry.announce.order;
+    const t = cfg.tokens;
+    const maxInOf = (usdt0: bigint) => (usdt0 * (10_000n + rc.rifSlippageBps) + 9_999n) / 10_000n;
+
+    // 1. Size by the swap's USD₮0: the float, the per-fill cap and the window budget.
+    const cap = await this.capacity();
+    let pv = await previewFill(chain, cfg.lens, order, fillable, this.solver, gasPrice);
+    let paid = pv.paid[0] ?? 0n;
+    let received = pv.received[0] ?? 0n;
+    if (paid === 0n || received === 0n) return this.fallback(orderHash, "zero-sized preview", true);
+    let usdt0In = await quoteSingleOut(chain, cfg, t.usdt0, k.out, k.fee, paid);
+    const fullIn = usdt0In;
+    const capPaid = [cap.bal, cap.maxFill, cap.window].reduce((a, b) => (a < b ? a : b));
+    let fillAmount = fillable;
+    if (maxInOf(usdt0In) > capPaid) {
+      const sized = this.sizeFill(orderHash, order, fillable, maxInOf(usdt0In), capPaid, `float ${fmtUnits(cap.bal, 6)}, per-fill cap ${fmtUnits(cap.maxFill, 6)}, window left ${fmtUnits(cap.window, 6)} USD₮0 for the swap`, cap.maxFill);
+      if (typeof sized !== "bigint") return sized;
+      fillAmount = sized;
+      pv = await previewFill(chain, cfg.lens, order, fillAmount, this.solver, gasPrice);
+      paid = pv.paid[0] ?? 0n;
+      received = pv.received[0] ?? 0n;
+      if (paid === 0n || received === 0n) return this.fallback(orderHash, "zero-sized preview", true);
+      usdt0In = await quoteSingleOut(chain, cfg, t.usdt0, k.out, k.fee, paid);
+      if (maxInOf(usdt0In) > capPaid) return this.fallback(orderHash, "re-preview above the solver's capacity");
+    }
+    const maxIn = maxInOf(usdt0In);
+    if (usdt0In < rc.minFillUsd6) return this.fallback(orderHash, `below REDEEM_MIN_FILL_USD (the swap ${fmtUnits(usdt0In, 6)} < ${fmtUnits(rc.minFillUsd6, 6)} USD₮0)`, fullIn < rc.minFillUsd6);
+
+    // 2. The redemption must be possible now.
+    if (cap.rbtc < cap.execFee) return this.fallback(orderHash, `solver RBTC float ${cap.rbtc} wei below one exec fee ${cap.execFee}`);
+    const rifOut = await rifForUsdrif(chain, cfg, received);
+    const blocker = await mocRedeemBlocker(chain, cfg, rifOut);
+    if (blocker) return this.fallback(orderHash, blocker);
+
+    // 3. Price: the payout never above the best other route's X for this USDRIF, the
+    //    swap's USD₮0 never above par (the contract refuses more).
+    const par = received / 10n ** 12n;
+    if (maxIn > par) {
+      const at = await this.recheckAt(order, gasPrice, paid, received, (pd, rv) => maxIn * pd * 10n ** 12n <= paid * rv);
+      return this.fallback(orderHash, `the payout costs up to ${fmtUnits(maxIn, 6)} USD₮0 to buy, above par ${fmtUnits(par, 6)} for ${fmtUnits(received, 18)} USDRIF`, true, at);
+    }
+    const alt = await this.deps.altGross(t.usdrif, k.out, received).catch(() => undefined);
+    if (alt !== undefined && paid > alt) {
+      const at = await this.recheckAt(order, gasPrice, paid, received, (pd, rv) => pd * received <= alt * rv);
+      return this.fallback(orderHash, `the order asks ${paid} of ${k.out}, above the best other route's ${alt} for ${fmtUnits(received, 18)} USDRIF`, true, at);
+    }
+
+    // 4. The subsidy: the swap's USD₮0 + gas + exec fee against the redemption's value.
+    const shape = this.shape(k.out);
+    const pre = await this.preSubsidy(orderHash, shape, rc.swapGasEstimate, gasPrice, cap.execFee, usdt0In, received);
+    if (pre) return pre;
+
+    const qACmin = RedeemFiller.floorRif(rifOut, rc.slippageBps);
+    const swap = {
+      venue: cfg.uniswap.router,
+      tokenIn: t.usdt0,
+      amountIn: maxIn,
+      data: encodeFunctionData({
+        abi: SWAP_ROUTER02_ABI,
+        functionName: "exactOutputSingle",
+        args: [{ tokenIn: t.usdt0, tokenOut: k.out, fee: k.fee, recipient: this.solver, amountOut: paid, amountInMaximum: maxIn, sqrtPriceLimitX96: 0n }],
+      }),
+    };
+    const data = encodeFunctionData({ abi: INVENTORY_SOLVER_ABI, functionName: "executeSwapFillAndRedeem", args: [packOrder(order) as never, entry.announce.sig, fillAmount, paid, qACmin, swap] });
+    const tag = `redeem ${orderHash} pay ${paid} of ${k.out} (bought for ≤${fmtUnits(maxIn, 6)} USD₮0, pool ${k.fee}) for ${fmtUnits(received, 18)} USDRIF → redeemTP ≥${fmtUnits(qACmin, 18)} RIF (alt ${alt ?? "none"})${this.premium(order)}`;
+    return { fn: "executeSwapFillAndRedeem", data, fillAmount, paid, payToken: k.out, received, recvToken: t.usdrif, spendUsd6: usdt0In, spendScales: false, redeemedUsdrif: received, qACmin, shape, tag, execFee: cap.execFee };
+  }
+
+  /**
+   * → RIF: paid out of the solver's RIF float and refilled in the same tx
+   * (`executeFillSwapAndRedeem`): the maker's USD₮0 swapped to USDRIF (`k.via`) or its
+   * USDRIF as is, redeemed with `qACmin` ≥ the RIF paid. A USDRIF → RIF sell the float
+   * cannot cover goes swap-funded instead, when `REDEEM_SWAP_OUT` lists RIF.
+   */
+  private async planRif(entry: BookEntry, k: Extract<RedeemKind, { kind: "rifOut" }>, fillable: bigint, gasPrice: bigint): Promise<FillPlan | FillOutcome> {
+    const { cfg, chain, rc } = this;
+    const { orderHash } = entry;
+    const order = entry.announce.order;
+    const t = cfg.tokens;
+    const payIn = order.legsIn[0]!.token;
+
+    // 1. Size by the RIF float — the solver's and what the funder (the EOA) can lend —,
+    //    the RIF per-fill cap and window budget.
+    const [cap, fund] = await Promise.all([this.capacity(t.rif), this.funderRif()]);
+    let pv = await previewFill(chain, cfg.lens, order, fillable, this.solver, gasPrice);
+    const paidFull = pv.paid[0] ?? 0n;
+    const capPaid = [cap.bal + fund.available, cap.maxFill, cap.window].reduce((a, b) => (a < b ? a : b));
+    if (paidFull > capPaid && k.via === undefined) {
+      const sk = this.swapKind(t.rif);
+      if (sk && sk.kind === "swapOut") return this.planSwap(entry, sk, fillable, gasPrice);
+    }
+    const sized = this.sizeFill(orderHash, order, fillable, paidFull, capPaid, `RIF float ${fmtUnits(cap.bal, 18)} + ${fmtUnits(fund.available, 18)} from the funder${fund.note ? ` (${fund.note})` : ""}, per-fill cap ${fmtUnits(cap.maxFill, 18)}, window left ${fmtUnits(cap.window, 18)} RIF`, cap.maxFill);
+    if (typeof sized !== "bigint") return sized;
+    const fillAmount = sized;
+    if (fillAmount !== fillable) pv = await previewFill(chain, cfg.lens, order, fillAmount, this.solver, gasPrice);
+    const paid = pv.paid[0] ?? 0n;
+    const received = pv.received[0] ?? 0n;
+    if (paid === 0n || received === 0n) return this.fallback(orderHash, "zero-sized preview", true);
+    if (paid > capPaid) return this.fallback(orderHash, "re-preview above the solver's capacity");
+
+    // 2. The refill: what the maker's token redeems to, at MoC's execution price.
+    const rs = rc.rifSlippageBps;
+    const [pACtp, swapped] = await Promise.all([mocPACtp(chain, cfg), k.via === undefined ? Promise.resolve(received) : quoteSingle(chain, cfg, t.usdt0, t.usdrif, k.via, received)]);
+    const minUsdrif = k.via === undefined ? received : (swapped * (10_000n - rs)) / 10_000n;
+    const refill = (minUsdrif * 10n ** 18n) / pACtp;
+    const qACmin = RedeemFiller.floorRif(refill, rs);
+    const value = (swapped * (10_000n - MOC_FEE_BPS)) / 10_000n / 10n ** 12n;
+    if (value < rc.minFillUsd6) return this.fallback(orderHash, `below REDEEM_MIN_FILL_USD (${fmtUnits(value, 6)} < ${fmtUnits(rc.minFillUsd6, 6)})`, true);
+    if (cap.rbtc < cap.execFee) return this.fallback(orderHash, `solver RBTC float ${cap.rbtc} wei below one exec fee ${cap.execFee}`);
+    const blocker = await mocRedeemBlocker(chain, cfg, refill);
+    if (blocker) return this.fallback(orderHash, blocker);
+
+    // 3. Price: the payout must fit under the refill floor (the contract refuses more).
+    if (paid > qACmin) {
+      const at = await this.recheckAt(order, gasPrice, paid, received, (pd, rv) => pd * received <= qACmin * rv);
+      return this.fallback(orderHash, `the order asks ${fmtUnits(paid, 18)} RIF, above the ≥${fmtUnits(qACmin, 18)} RIF its redemption refills`, true, at);
+    }
+
+    // 4. The subsidy: the RIF paid (at MoC's price) + gas + exec fee against the USDRIF redeemed.
+    const spendUsd6 = (paid * pACtp) / 10n ** 18n / 10n ** 12n;
+    const shape = this.shape(t.rif, payIn);
+    const pre = await this.preSubsidy(orderHash, shape, rc.rifGasEstimate, gasPrice, cap.execFee, spendUsd6, swapped);
+    if (pre) return pre;
+
+    const swap =
+      k.via === undefined
+        ? { venue: zeroAddress, tokenIn: zeroAddress, amountIn: 0n, data: "0x" as Hex }
+        : {
+            venue: cfg.uniswap.router,
+            tokenIn: t.usdt0,
+            amountIn: 0n,
+            data: encodeFunctionData({
+              abi: SWAP_ROUTER02_ABI,
+              functionName: "exactInputSingle",
+              args: [{ tokenIn: t.usdt0, tokenOut: t.usdrif, fee: k.via, recipient: this.solver, amountIn: received, amountOutMinimum: minUsdrif, sqrtPriceLimitX96: 0n }],
+            }),
+          };
+    // The shortfall the solver's own RIF leaves, drawn from the funder in the fill tx.
+    const fromFunder = paid > cap.bal ? paid - cap.bal : 0n;
+    const data = encodeFunctionData({ abi: INVENTORY_SOLVER_ABI, functionName: "executeFillSwapAndRedeem", args: [packOrder(order) as never, entry.announce.sig, fillAmount, paid, qACmin, fromFunder, swap] });
+    const how = k.via === undefined ? `${fmtUnits(received, 18)} USDRIF` : `${fmtUnits(received, 6)} USD₮0 → ≥${fmtUnits(minUsdrif, 18)} USDRIF`;
+    const tag = `redeem ${orderHash} pay ${fmtUnits(paid, 18)} RIF from the float${fromFunder ? ` (${fmtUnits(fromFunder, 18)} drawn from the funder)` : ""} for ${how} → redeemTP ≥${fmtUnits(qACmin, 18)} RIF${this.premium(order)}`;
+    return { fn: "executeFillSwapAndRedeem", data, fillAmount, paid, payToken: t.rif, received, recvToken: payIn, spendUsd6, spendScales: true, redeemedUsdrif: swapped, qACmin, shape, tag, execFee: cap.execFee };
+  }
+
+  /**
+   * RIF → USD₮0 / X: the maker's RIF minted to USDRIF in the fill tx (`executeFillAndMint`;
+   * `executeSwapFillAndMint` pays X bought with USD₮0 as {@link planSwap} does). "Par" is the
+   * RIF's value at MoC's price — the contract refuses to spend more USD₮0 — and the payout
+   * is never above the best other route's for the same RIF.
+   */
+  private async planRifIn(entry: BookEntry, k: Extract<RedeemKind, { kind: "rifIn" }>, fillable: bigint, gasPrice: bigint): Promise<FillPlan | FillOutcome> {
+    const { cfg, chain, rc } = this;
+    const { orderHash } = entry;
+    const order = entry.announce.order;
+    const t = cfg.tokens;
+    const out = k.out;
+    const payToken = out?.token ?? t.usdt0;
+    const maxInOf = (usdt0: bigint) => (usdt0 * (10_000n + rc.rifSlippageBps) + 9_999n) / 10_000n;
+    // The USD₮0 a payout costs: itself, or the swap buying it (quote, and its allowance).
+    const costOf = async (paid: bigint) => {
+      const quoted = out ? await quoteSingleOut(chain, cfg, t.usdt0, out.token, out.fee, paid) : paid;
+      return { quoted, max: out ? maxInOf(quoted) : paid };
+    };
+
+    // 1. Size by the USD₮0 the fill spends: the float, the per-fill cap and the window.
+    const cap = await this.capacity(t.usdt0, OPER_MINT_TP);
+    const capPaid = [cap.bal, cap.maxFill, cap.window].reduce((a, b) => (a < b ? a : b));
+    let pv = await previewFill(chain, cfg.lens, order, fillable, this.solver, gasPrice);
+    let paid = pv.paid[0] ?? 0n;
+    let received = pv.received[0] ?? 0n;
+    if (paid === 0n || received === 0n) return this.fallback(orderHash, "zero-sized preview", true);
+    let cost = await costOf(paid);
+    const fullCost = cost.max;
+    let fillAmount = fillable;
+    if (cost.max > capPaid) {
+      const sized = this.sizeFill(orderHash, order, fillable, cost.max, capPaid, `float ${fmtUnits(cap.bal, 6)}, per-fill cap ${fmtUnits(cap.maxFill, 6)}, window left ${fmtUnits(cap.window, 6)} USD₮0`, cap.maxFill);
+      if (typeof sized !== "bigint") return sized;
+      fillAmount = sized;
+      pv = await previewFill(chain, cfg.lens, order, fillAmount, this.solver, gasPrice);
+      paid = pv.paid[0] ?? 0n;
+      received = pv.received[0] ?? 0n;
+      if (paid === 0n || received === 0n) return this.fallback(orderHash, "zero-sized preview", true);
+      cost = await costOf(paid);
+      if (cost.max > capPaid) return this.fallback(orderHash, "re-preview above the solver's capacity");
+    }
+    if (cost.quoted < rc.minFillUsd6) return this.fallback(orderHash, `below REDEEM_MIN_FILL_USD (${fmtUnits(cost.quoted, 6)} < ${fmtUnits(rc.minFillUsd6, 6)} USD₮0)`, fullCost < rc.minFillUsd6);
+
+    // 2. The mint must be possible now.
+    if (cap.rbtc < cap.execFee) return this.fallback(orderHash, `solver RBTC float ${cap.rbtc} wei below one exec fee ${cap.execFee}`);
+    const blocker = await mocMintBlocker(chain, cfg);
+    if (blocker) return this.fallback(orderHash, blocker);
+
+    // 3. Price: the USD₮0 spent never above the RIF's MoC value, the payout never above
+    //    the best other route's for this RIF.
+    const pACtp = await mocPACtp(chain, cfg);
+    const valueUsdrif = (received * pACtp) / 10n ** 18n;
+    const par = valueUsdrif / 10n ** 12n;
+    if (cost.max > par) {
+      const at = await this.recheckAt(order, gasPrice, paid, received, (pd, rv) => cost.max * pd * 10n ** 30n <= paid * rv * pACtp);
+      return this.fallback(orderHash, `the payout costs up to ${fmtUnits(cost.max, 6)} USD₮0, above the ${fmtUnits(received, 18)} RIF's MoC value ${fmtUnits(par, 6)}`, true, at);
+    }
+    const alt = await this.deps.altGross(t.rif, payToken, received).catch(() => undefined);
+    if (alt !== undefined && paid > alt) {
+      const at = await this.recheckAt(order, gasPrice, paid, received, (pd, rv) => pd * received <= alt * rv);
+      return this.fallback(orderHash, `the order asks ${paid} of ${payToken}, above the best other route's ${alt} for ${fmtUnits(received, 18)} RIF`, true, at);
+    }
+
+    // 4. The subsidy: the USD₮0 spent + gas + exec fee against the RIF's mint value.
+    const shape = this.shape(payToken, t.rif);
+    const pre = await this.preSubsidy(orderHash, shape, out ? rc.swapGasEstimate : rc.mintGasEstimate, gasPrice, cap.execFee, cost.quoted, valueUsdrif);
+    if (pre) return pre;
+
+    // qTP: the RIF's value less the MoC fee and the slippage allowance (MoC refunds the RIF it does not use).
+    const qTP = RedeemFiller.floorRif(valueUsdrif, rc.slippageBps);
+    const sig = entry.announce.sig;
+    let fn: MintFn;
+    let data: Hex;
+    if (out) {
+      const swap = {
+        venue: cfg.uniswap.router,
+        tokenIn: t.usdt0,
+        amountIn: cost.max,
+        data: encodeFunctionData({
+          abi: SWAP_ROUTER02_ABI,
+          functionName: "exactOutputSingle",
+          args: [{ tokenIn: t.usdt0, tokenOut: out.token, fee: out.fee, recipient: this.solver, amountOut: paid, amountInMaximum: cost.max, sqrtPriceLimitX96: 0n }],
+        }),
+      };
+      fn = "executeSwapFillAndMint";
+      data = encodeFunctionData({ abi: INVENTORY_SOLVER_ABI, functionName: fn, args: [packOrder(order) as never, sig, fillAmount, paid, qTP, swap] });
+    } else {
+      fn = "executeFillAndMint";
+      data = encodeFunctionData({ abi: INVENTORY_SOLVER_ABI, functionName: fn, args: [packOrder(order) as never, sig, fillAmount, paid, qTP] });
+    }
+    const how = out ? `${paid} of ${out.token} (bought for ≤${fmtUnits(cost.max, 6)} USD₮0, pool ${out.fee})` : `${fmtUnits(paid, 6)} USD₮0`;
+    const tag = `mint ${orderHash} pay ${how} for ${fmtUnits(received, 18)} RIF → mintTP ${fmtUnits(qTP, 18)} USDRIF (alt ${alt ?? "none"})${this.premium(order)}`;
+    return { fn, data, fillAmount, paid, payToken, received, recvToken: t.rif, spendUsd6: cost.quoted, spendScales: !out, redeemedUsdrif: valueUsdrif, qACmin: 0n, qTP, shape, tag, execFee: cap.execFee };
+  }
+
+  /**
+   * → USDRIF: paid out of the solver's USDRIF float and refilled in the same tx
+   * (`executeFillSwapAndMint`) — the mirror of {@link planRif}: the maker's USD₮0 swapped to
+   * RIF (`k.via`) or its RIF as is, minted for at least the USDRIF paid.
+   */
+  private async planUsdrifOut(entry: BookEntry, k: Extract<RedeemKind, { kind: "usdrifOut" }>, fillable: bigint, gasPrice: bigint): Promise<FillPlan | FillOutcome> {
+    const { cfg, chain, rc } = this;
+    const { orderHash } = entry;
+    const order = entry.announce.order;
+    const t = cfg.tokens;
+    const payIn = order.legsIn[0]!.token;
+
+    // 1. Size by the USDRIF float — the solver's and what the funder can lend —, the
+    //    USDRIF per-fill cap and window budget.
+    const [cap, fund] = await Promise.all([this.capacity(t.usdrif, OPER_MINT_TP), this.funderAvailable(t.usdrif)]);
+    let pv = await previewFill(chain, cfg.lens, order, fillable, this.solver, gasPrice);
+    const paidFull = pv.paid[0] ?? 0n;
+    const capPaid = [cap.bal + fund.available, cap.maxFill, cap.window].reduce((a, b) => (a < b ? a : b));
+    const sized = this.sizeFill(orderHash, order, fillable, paidFull, capPaid, `USDRIF float ${fmtUnits(cap.bal, 18)} + ${fmtUnits(fund.available, 18)} from the funder${fund.note ? ` (${fund.note})` : ""}, per-fill cap ${fmtUnits(cap.maxFill, 18)}, window left ${fmtUnits(cap.window, 18)} USDRIF`, cap.maxFill);
+    if (typeof sized !== "bigint") return sized;
+    const fillAmount = sized;
+    if (fillAmount !== fillable) pv = await previewFill(chain, cfg.lens, order, fillAmount, this.solver, gasPrice);
+    const paid = pv.paid[0] ?? 0n;
+    const received = pv.received[0] ?? 0n;
+    if (paid === 0n || received === 0n) return this.fallback(orderHash, "zero-sized preview", true);
+    if (paid > capPaid) return this.fallback(orderHash, "re-preview above the solver's capacity");
+
+    // 2. The refill: what the maker's RIF (or USD₮0 swapped to RIF) mints, at MoC's price.
+    const rs = rc.rifSlippageBps;
+    const [pACtp, swapped] = await Promise.all([mocPACtp(chain, cfg), k.via === undefined ? Promise.resolve(received) : quoteSingle(chain, cfg, t.usdt0, t.rif, k.via, received)]);
+    const minRif = k.via === undefined ? received : (swapped * (10_000n - rs)) / 10_000n;
+    const ceiling = RedeemFiller.floorRif((minRif * pACtp) / 10n ** 18n, rs);
+    const valueUsdrif = (swapped * pACtp) / 10n ** 18n;
+    const value = (valueUsdrif * (10_000n - MOC_FEE_BPS)) / 10_000n / 10n ** 12n;
+    if (value < rc.minFillUsd6) return this.fallback(orderHash, `below REDEEM_MIN_FILL_USD (${fmtUnits(value, 6)} < ${fmtUnits(rc.minFillUsd6, 6)})`, true);
+    if (cap.rbtc < cap.execFee) return this.fallback(orderHash, `solver RBTC float ${cap.rbtc} wei below one exec fee ${cap.execFee}`);
+    const blocker = await mocMintBlocker(chain, cfg);
+    if (blocker) return this.fallback(orderHash, blocker);
+
+    // 3. Price: the payout must fit under what the mint surely refills.
+    if (paid > ceiling) {
+      const at = await this.recheckAt(order, gasPrice, paid, received, (pd, rv) => pd * received <= ceiling * rv);
+      return this.fallback(orderHash, `the order asks ${fmtUnits(paid, 18)} USDRIF, above the ${fmtUnits(ceiling, 18)} USDRIF its mint refills`, true, at);
+    }
+
+    // 4. The subsidy: the USDRIF paid (at $1) + gas + exec fee against the RIF's mint value.
+    const spendUsd6 = paid / 10n ** 12n;
+    const shape = this.shape(t.usdrif, payIn);
+    const pre = await this.preSubsidy(orderHash, shape, k.via === undefined ? rc.mintGasEstimate : rc.swapGasEstimate, gasPrice, cap.execFee, spendUsd6, valueUsdrif);
+    if (pre) return pre;
+
+    const swap =
+      k.via === undefined
+        ? { venue: zeroAddress, tokenIn: zeroAddress, amountIn: 0n, data: "0x" as Hex }
+        : {
+            venue: cfg.uniswap.router,
+            tokenIn: t.usdt0,
+            amountIn: 0n,
+            data: encodeFunctionData({
+              abi: SWAP_ROUTER02_ABI,
+              functionName: "exactInputSingle",
+              args: [{ tokenIn: t.usdt0, tokenOut: t.rif, fee: k.via, recipient: this.solver, amountIn: received, amountOutMinimum: minRif, sqrtPriceLimitX96: 0n }],
+            }),
+          };
+    const fromFunder = paid > cap.bal ? paid - cap.bal : 0n;
+    // qTP = the payout: the float comes back whole, and MoC refunds the margin as RIF.
+    const qTP = paid;
+    const data = encodeFunctionData({ abi: INVENTORY_SOLVER_ABI, functionName: "executeFillSwapAndMint", args: [packOrder(order) as never, entry.announce.sig, fillAmount, paid, qTP, fromFunder, swap] });
+    const how = k.via === undefined ? `${fmtUnits(received, 18)} RIF` : `${fmtUnits(received, 6)} USD₮0 → ≥${fmtUnits(minRif, 18)} RIF`;
+    const tag = `mint ${orderHash} pay ${fmtUnits(paid, 18)} USDRIF from the float${fromFunder ? ` (${fmtUnits(fromFunder, 18)} drawn from the funder)` : ""} for ${how} → mintTP ${fmtUnits(qTP, 18)} USDRIF${this.premium(order)}`;
+    return { fn: "executeFillSwapAndMint", data, fillAmount, paid, payToken: t.usdrif, received, recvToken: payIn, spendUsd6, spendScales: true, redeemedUsdrif: valueUsdrif, qACmin: 0n, qTP, shape, tag, execFee: cap.execFee };
+  }
+
+  /** The pre-simulation subsidy check, or `undefined` when it fits. */
+  private async preSubsidy(orderHash: Hex, shape: string, base: bigint, gasPrice: bigint, execFee: bigint, spendUsd6: bigint, redeemedUsdrif: bigint): Promise<FillOutcome | undefined> {
+    const preCost = await this.deps.rbtcToUsd6(gasPrice * this.pricedGas(shape, base) + execFee);
+    if (preCost === undefined) return this.fallback(orderHash, "cannot price gas in USD₮0");
+    const preSubsidy = RedeemFiller.subsidyOf(spendUsd6, redeemedUsdrif, preCost);
+    if (preSubsidy > this.subsidyLeftUsd6()) return this.fallback(orderHash, `subsidy budget spent (${fmtUnits(this.subsidySpentUsd6, 6)} of ${fmtUnits(this.rc.subsidyUsd6, 6)} USD; this fill needs ${fmtUnits(preSubsidy, 6)})`);
+    return undefined;
+  }
+
+  private premium(order: Order): string {
     const ex = exclusivityFor(order, this.solver, BigInt(Math.floor(Date.now() / 1000)));
-    const premium = ex.kind === "soft" ? ` (in-window outsider: +${ex.overrideBps} bps to the maker)` : "";
-    const tag = `redeem ${orderHash} pay ${fmtUnits(paid, 6)} USD₮0 for ${fmtUnits(received, 18)} USDRIF → redeemTP ≥${fmtUnits(qACmin, 18)} RIF (alt ${alt !== undefined ? fmtUnits(alt, 6) : "none"})${premium}`;
+    return ex.kind === "soft" ? ` (in-window outsider: +${ex.overrideBps} bps to the maker)` : "";
+  }
+
+  /** Simulate, size the gas, re-check the subsidy at the estimate, send. Any of the six entries. */
+  private async send(entry: BookEntry, plan: FillPlan, gasPrice: bigint): Promise<FillOutcome> {
+    const { cfg, chain } = this;
+    const { orderHash } = entry;
+    const order = entry.announce.order;
+    const { data, tag, shape, received } = plan;
 
     // 6. Simulate the exact calldata from the operator.
-    let simPaid = paid;
+    let simPaid = plan.paid;
     try {
       const sim = await chain.pub.call({ account: chain.me, to: this.solver, data });
       if (!sim.data) throw new Error("simulation returned no data");
-      const [paidArr] = decodeFunctionResult({ abi: USDRIF_SOLVER_ABI, functionName: "executeFillAndRedeem", data: sim.data }) as readonly [readonly bigint[], bigint];
+      const [paidArr] = decodeFunctionResult({ abi: INVENTORY_SOLVER_ABI, functionName: plan.fn, data: sim.data }) as readonly [readonly bigint[], bigint];
       simPaid = paidArr[0] ?? 0n;
     } catch (e) {
       if (!cfg.dryRun) throw e;
       this.log(`[dry-run] [redeem] simulation reverted (operator not set?): ${e instanceof Error ? e.message.split("\n")[0] : e}`);
       this.log(`[dry-run] [redeem] would fill ${tag}`);
-      return { orderHash, status: "dry-run", paid, received, strategy: "redeem" };
+      return { orderHash, status: "dry-run", paid: plan.paid, received, strategy: "redeem" };
     }
-    if (simPaid > paid) throw new Error("simulation worse than preview");
+    if (simPaid > plan.paid) throw new Error("simulation worse than preview");
     if (cfg.dryRun) {
       this.log(`[dry-run] [redeem] would fill ${tag} (simulation ok)`);
       return { orderHash, status: "dry-run", paid: simPaid, received, strategy: "redeem" };
     }
+    const spend = plan.spendScales && plan.paid > 0n ? (plan.spendUsd6 * simPaid) / plan.paid : plan.spendUsd6;
 
     // 7. Gas limit = estimate × 1.25 within the shared budget; the subsidy re-checked at the estimate × r.
     const est = await chain.pub.estimateGas({ account: chain.me, to: this.solver, data, gasPrice });
     const gas = (est * GAS_LIMIT_PCT + 99n) / 100n;
     const room = this.guard.gasRoom(gas * gasPrice, Date.now());
     if (room) return this.fallback(orderHash, room);
-    const realCost = await costAt(this.gasRatios.priced(shape, est));
+    const realCost = await this.deps.rbtcToUsd6(gasPrice * this.gasRatios.priced(shape, est) + plan.execFee);
     if (realCost === undefined) return this.fallback(orderHash, "cannot price gas in USD₮0");
-    const subsidy = RedeemFiller.subsidyOf(simPaid, received, realCost);
+    const subsidy = RedeemFiller.subsidyOf(spend, plan.redeemedUsdrif, realCost);
     if (subsidy > this.subsidyLeftUsd6()) return this.fallback(orderHash, `subsidy budget spent at the estimate ${est} (needs ${fmtUnits(subsidy, 6)}, ${fmtUnits(this.subsidyLeftUsd6(), 6)} left)`);
 
     // 8. Send. The subsidy is reserved until the receipt settles it.
-    const value = (received * (10_000n - MOC_FEE_BPS)) / 10_000n / 10n ** 12n;
+    const value = (plan.redeemedUsdrif * (10_000n - MOC_FEE_BPS)) / 10_000n / 10n ** 12n;
     const r = await broadcast(chain, this.guard, {
       to: this.solver,
       data,
@@ -374,16 +872,17 @@ export class RedeemFiller {
       gasMeter: { shape, estimate: est.toString() },
       info: {
         tag,
-        payToken: t.usdt0,
+        payToken: plan.payToken,
         paid: simPaid.toString(),
-        recvToken: t.usdrif,
+        recvToken: plan.recvToken,
         received: received.toString(),
-        // Before gas: the redemption's value less the payout (the subsidy covers the rest).
-        profitEst: (value - simPaid).toString(),
-        profitToken: t.usdt0,
-        route: "redemption",
-        execFee: cap.execFee.toString(),
-        qACmin: qACmin.toString(),
+        // Before gas: the redemption's value less the payout's cost (the subsidy covers the rest).
+        profitEst: (value - spend).toString(),
+        profitToken: cfg.tokens.usdt0,
+        route: plan.qTP !== undefined ? "mint" : "redemption",
+        execFee: plan.execFee.toString(),
+        ...(plan.qTP !== undefined ? { qTP: plan.qTP.toString() } : { qACmin: plan.qACmin.toString() }),
+        ...(plan.fn !== "executeFillAndRedeem" ? { spendUsd6: spend.toString(), redeemedUsdrif: plan.redeemedUsdrif.toString() } : {}),
       },
     });
     switch (r.kind) {
@@ -424,19 +923,30 @@ export class RedeemFiller {
     const gasWei = res.gasCostWei ?? 0n;
     const execFee = BigInt(p.info?.execFee ?? "0");
     if (res.status === "success") {
-      const paid = BigInt(p.info?.paid ?? "0");
-      const received = BigInt(p.info?.received ?? "0");
+      // Swap-funded / RIF-float fills carry their USD cost and the USDRIF they redeemed.
+      const paid = BigInt(p.info?.spendUsd6 ?? p.info?.paid ?? "0");
+      const received = BigInt(p.info?.redeemedUsdrif ?? p.info?.received ?? "0");
       const cost = (await this.deps.rbtcToUsd6(gasWei + execFee).catch(() => undefined)) ?? 0n;
       this.addSubsidy(RedeemFiller.subsidyOf(paid, received, cost));
-      this.state.fills = (this.state.fills ?? 0) + 1;
-      this.state.volumeUsdrif = (BigInt(this.state.volumeUsdrif ?? "0") + received).toString();
+      const mint = p.info?.qTP !== undefined;
+      if (mint) {
+        this.state.mintFills = (this.state.mintFills ?? 0) + 1;
+        this.state.mintVolumeUsdrif = (BigInt(this.state.mintVolumeUsdrif ?? "0") + received).toString();
+      } else {
+        this.state.fills = (this.state.fills ?? 0) + 1;
+        this.state.volumeUsdrif = (BigInt(this.state.volumeUsdrif ?? "0") + received).toString();
+      }
       const op = this.opFromLogs(res.logs);
       if (op) {
-        (this.state.ops ??= []).push({ opId: op.opId.toString(), tx: p.hash, qTP: op.qTP.toString(), qACmin: op.qACmin.toString(), at: Date.now() });
+        (this.state.ops ??= []).push({ opId: op.opId.toString(), tx: p.hash, qTP: op.qTP.toString(), qACmin: op.qACmin.toString(), at: Date.now(), ...(op.mint ? { mint: true as const } : {}) });
         if (this.state.ops.length > 200) this.state.ops.splice(0, this.state.ops.length - 200);
-        this.log(`  [redeem] MoC op ${op.opId} queued: ${fmtUnits(op.qTP, 18)} USDRIF → ≥${fmtUnits(op.qACmin, 18)} RIF to the solver`);
+        this.log(
+          op.mint
+            ? `  [redeem] MoC op ${op.opId} queued: ≤${fmtUnits(op.qACmin, 18)} RIF → ${fmtUnits(op.qTP, 18)} USDRIF to the solver (mint)`
+            : `  [redeem] MoC op ${op.opId} queued: ${fmtUnits(op.qTP, 18)} USDRIF → ≥${fmtUnits(op.qACmin, 18)} RIF to the solver`,
+        );
       } else {
-        this.log(`  [redeem] ${p.hash}: no RedemptionInitiated log in the receipt (op not tracked)`);
+        this.log(`  [redeem] ${p.hash}: no ${mint ? "MintInitiated" : "RedemptionInitiated"} log in the receipt (op not tracked)`);
       }
     } else {
       // Reverted / dropped: the gas is lost; it is part of what redemption-backing cost.
@@ -451,13 +961,14 @@ export class RedeemFiller {
     if (this.subsidySpentUsd6 >= this.rc.subsidyUsd6) this.log(`[redeem] REDEMPTION_SUBSIDY_USD spent (${fmtUnits(this.subsidySpentUsd6, 6)} of ${fmtUnits(this.rc.subsidyUsd6, 6)}): redemption-backed fills stop; USDRIF sells fall back to the other routes`);
   }
 
-  /** The solver's `RedemptionInitiated` in a receipt's logs. */
-  opFromLogs(logs: Resolution["logs"]): { opId: bigint; qTP: bigint; qACmin: bigint } | undefined {
+  /** The solver's `RedemptionInitiated` / `MintInitiated` in a receipt's logs (for a mint, `qACmin` carries its `qACmax`). */
+  opFromLogs(logs: Resolution["logs"]): { opId: bigint; qTP: bigint; qACmin: bigint; mint?: true } | undefined {
     for (const l of logs ?? []) {
       if (lc(l.address) !== lc(this.solver)) continue;
       try {
-        const ev = decodeEventLog({ abi: USDRIF_SOLVER_ABI, data: l.data, topics: l.topics as [Hex, ...Hex[]] });
+        const ev = decodeEventLog({ abi: INVENTORY_SOLVER_ABI, data: l.data, topics: l.topics as [Hex, ...Hex[]] });
         if (ev.eventName === "RedemptionInitiated") return { opId: ev.args.opId, qTP: ev.args.qTP, qACmin: ev.args.qACmin };
+        if (ev.eventName === "MintInitiated") return { opId: ev.args.opId, qTP: ev.args.qTP, qACmin: ev.args.qACmax, mint: true };
       } catch {
         // another event of the solver
       }
@@ -482,7 +993,7 @@ export class RedeemFiller {
     const first = await this.chain.pub.readContract({ address: this.cfg.moc.queue, abi: MOC_QUEUE_ABI, functionName: "firstOperId" });
     const keep = ops.filter((o) => BigInt(o.opId) >= first);
     if (keep.length === ops.length) return;
-    this.log(`[redeem] MoC op(s) ${ops.filter((o) => BigInt(o.opId) < first).map((o) => o.opId).join(", ")} executed: their RIF is on the solver`);
+    this.log(`[redeem] MoC op(s) ${ops.filter((o) => BigInt(o.opId) < first).map((o) => o.opId).join(", ")} executed: their RIF / USDRIF is on the solver`);
     this.state.opsDone = (this.state.opsDone ?? 0) + (ops.length - keep.length);
     this.state.ops = keep;
     this.persist();
@@ -492,7 +1003,7 @@ export class RedeemFiller {
   async readFloats(now: number = Date.now()): Promise<SolverFloats> {
     const { cfg, chain } = this;
     const s = this.solver;
-    const [cap, rif, usdrif] = await Promise.all([this.capacity(), balanceOf(chain, cfg.tokens.rif, s), balanceOf(chain, cfg.tokens.usdrif, s)]);
+    const [cap, rif, usdrif, fund] = await Promise.all([this.capacity(), balanceOf(chain, cfg.tokens.rif, s), balanceOf(chain, cfg.tokens.usdrif, s), this.funderRif()]);
     this.floats = {
       at: now,
       usdt0: cap.bal,
@@ -501,6 +1012,8 @@ export class RedeemFiller {
       usdrif,
       maxFill: cap.maxFill,
       execFee: cap.execFee,
+      funderRif: fund.available,
+      funderApproved: fund.allowance > 0n,
       lowUsdt0: cap.bal < cap.maxFill,
       lowRbtc: cap.rbtc < cap.execFee * LOW_RBTC_OPS,
     };
@@ -522,6 +1035,8 @@ export class RedeemFiller {
             usdrif: fmtUnits(f.usdrif, 18),
             maxFillUsdt0: fmtUnits(f.maxFill, 6),
             execFeeWei: f.execFee.toString(),
+            funderRif: fmtUnits(f.funderRif, 18),
+            funderApproved: f.funderApproved,
             lowUsdt0: f.lowUsdt0,
             lowRbtc: f.lowRbtc,
           }
@@ -533,33 +1048,113 @@ export class RedeemFiller {
       subsidyBudgetUsd: fmtUnits(this.rc.subsidyUsd6, 6),
       subsidyExhausted: this.subsidyLeftUsd6() === 0n,
       redemptionBacked: { fills: st.fills ?? 0, volumeUsdrif: fmtUnits(BigInt(st.volumeUsdrif ?? "0"), 18) },
+      mintBacked: { fills: st.mintFills ?? 0, volumeUsdrif: fmtUnits(BigInt(st.mintVolumeUsdrif ?? "0"), 18) },
       notRedemptionBacked: { fills: st.otherFills ?? 0, volumeUsdrif: fmtUnits(BigInt(st.otherVolumeUsdrif ?? "0"), 18) },
     };
   }
 
+  /** What the funder can lend a RIF fill now ({@link funderAvailable} of RIF). */
+  funderRif(): ReturnType<RedeemFiller["funderAvailable"]> {
+    return this.funderAvailable(this.cfg.tokens.rif);
+  }
+
   /**
-   * B.4 option (a): the RIF on the solver → the operator EOA, the RIF rail's inventory.
-   * `withdraw` is OWNER-only on the solver: when the owner is this EOA the call is sent
-   * (`sendable`); otherwise it is returned for the owner to send (`cast send …`).
+   * What the funder can lend a float fill of `token` (RIF or USDRIF) now:
+   * `min(balance − keep, allowance to the solver)`. When the funder is this EOA, `keep` =
+   * its spot reserve's target of that token (RIF at MoC's price, USDRIF at $1), so a draw
+   * never starves the small-ticket reserve. 0 with no funder set.
+   */
+  async funderAvailable(token: Address): Promise<{ funder: Address; available: bigint; balance: bigint; allowance: bigint; keep: bigint; note?: string }> {
+    const { cfg, chain } = this;
+    const funder = (await chain.pub.readContract({ address: this.solver, abi: INVENTORY_SOLVER_ABI, functionName: "funder" })) as Address;
+    if (lc(funder) === lc(zeroAddress)) return { funder, available: 0n, balance: 0n, allowance: 0n, keep: 0n, note: "no funder set" };
+    const [balance, allowance] = await Promise.all([balanceOf(chain, token, funder), allowanceFrom(chain, token, funder, this.solver)]);
+    let keep = 0n;
+    const reserve = cfg.policy.spot.reserves.find((r) => lc(r.token) === lc(token));
+    if (reserve && lc(funder) === lc(chain.me)) {
+      keep = lc(token) === lc(cfg.tokens.rif) ? (reserve.targetUsd6 * 10n ** 12n * 10n ** 18n) / (await mocPACtp(chain, cfg)) : reserve.targetUsd6 * 10n ** 12n;
+    }
+    const free = balance > keep ? balance - keep : 0n;
+    const available = free < allowance ? free : allowance;
+    const note = allowance === 0n && balance > 0n ? "the funder has not approved the solver (approve-solver-rif)" : undefined;
+    return { funder, available, balance, allowance, keep, ...(note ? { note } : {}) };
+  }
+
+  /**
+   * RIF back from the solver to this EOA. As the solver's funder: the operator's
+   * `returnToFunder` of what the EOA lent and is owed (`min(owed, balance)`) — the RIF loan,
+   * else the USDRIF loan (a second call returns the other). Otherwise, or with nothing owed,
+   * the owner's `withdraw` of the RIF (returned for the owner to send when this EOA is not
+   * the owner: `sendable` false).
    */
   async withdrawRifCall(): Promise<{ to: Address; data: Hex; amount: bigint; owner: Address; sendable: boolean }> {
     const { cfg, chain } = this;
-    const [amount, owner] = await Promise.all([
+    const [amount, owner, funder] = await Promise.all([
       balanceOf(chain, cfg.tokens.rif, this.solver),
-      chain.pub.readContract({ address: this.solver, abi: USDRIF_SOLVER_ABI, functionName: "owner" }) as Promise<Address>,
+      chain.pub.readContract({ address: this.solver, abi: INVENTORY_SOLVER_ABI, functionName: "owner" }) as Promise<Address>,
+      chain.pub.readContract({ address: this.solver, abi: INVENTORY_SOLVER_ABI, functionName: "funder" }) as Promise<Address>,
     ]);
-    const data = encodeFunctionData({ abi: USDRIF_SOLVER_ABI, functionName: "withdraw", args: [cfg.tokens.rif, amount, chain.me] });
+    if (lc(funder) === lc(chain.me)) {
+      for (const token of [cfg.tokens.rif, cfg.tokens.usdrif]) {
+        const [owed, bal] = await Promise.all([
+          chain.pub.readContract({ address: this.solver, abi: INVENTORY_SOLVER_ABI, functionName: "owedToFunder", args: [funder, token] }) as Promise<bigint>,
+          token === cfg.tokens.rif ? Promise.resolve(amount) : balanceOf(chain, token, this.solver),
+        ]);
+        const back = owed < bal ? owed : bal;
+        if (back === 0n) continue;
+        const data = encodeFunctionData({ abi: INVENTORY_SOLVER_ABI, functionName: "returnToFunder", args: [token, back] });
+        return { to: this.solver, data, amount: back, owner, sendable: true };
+      }
+    }
+    const data = encodeFunctionData({ abi: INVENTORY_SOLVER_ABI, functionName: "withdraw", args: [cfg.tokens.rif, amount, chain.me] });
     return { to: this.solver, data, amount, owner, sendable: lc(owner) === lc(chain.me) };
   }
 
   /**
-   * The QUOTE candidate (./quote.ts): a USDRIF → USD₮0 ticket of `amountIn` USDRIF, PULL
-   * delivery (the solver fills a plain order as `msg.sender`). `grossOut` = the redemption's
-   * value (USDRIF at $1 less the MoC fee), `costOut` = gas + exec fee; `subsidyRoomOut` =
-   * what the budget can add on top, so the quoter can match the best other route
-   * ({@link Quoter}). Capped by the solver's capacity. Refused like the fill.
+   * The EOA's one-time approval of the solver so float fills can draw on its RIF — and, with
+   * `REDEEM_MINT_FILL`, its USDRIF: the first one missing (one tx at a time; call again for
+   * the next), `undefined` when all are granted.
    */
-  async quote(amountIn: bigint, gasPrice: bigint): Promise<Verdict<{ candidate: PricedCandidate & { subsidyRoomOut: bigint } }>> {
+  async approveRifCall(): Promise<{ to: Address; data: Hex } | undefined> {
+    const { cfg, chain } = this;
+    for (const token of this.rc.mintFill ? [cfg.tokens.rif, cfg.tokens.usdrif] : [cfg.tokens.rif]) {
+      if ((await allowanceFrom(chain, token, chain.me, this.solver)) >= 2n ** 128n) continue;
+      return { to: token, data: encodeFunctionData({ abi: erc20Abi, functionName: "approve", args: [this.solver, 2n ** 256n - 1n] }) };
+    }
+    return undefined;
+  }
+
+  /** Whether this strategy quotes `tokenIn → tokenOut` ({@link kindOfPair}). */
+  quotes(tokenIn: Address, tokenOut: Address): boolean {
+    return this.kindOfPair(tokenIn, tokenOut) !== undefined;
+  }
+
+  /**
+   * The QUOTE candidate (./quote.ts) for `amountIn` of `tokenIn` → `tokenOut`, PULL delivery
+   * (the solver fills a plain order as `msg.sender`), every amount in `tokenOut` units:
+   *  • USDRIF → USD₮0: `grossOut` = the redemption's value (USDRIF at $1 less the MoC fee);
+   *  • USDRIF → X: what that value buys of X on the swap's pool;
+   *  • → RIF: the refill floor — the RIF the redeemed USDRIF delivers less fee and
+   *    REDEEM_RIF_SLIPPAGE_BPS (a fill may not pay more), so the subsidy room covers at
+   *    most the gas, never RIF beyond the refill;
+   *  • RIF → USD₮0 / X: the RIF's mint value (MoC's price less the fee), as USD₮0 or bought as X;
+   *  • → USDRIF: the mint's refill floor, the mirror of → RIF.
+   * `costOut` = gas + exec fee; `subsidyRoomOut` = what the budget can add, so the quoter can
+   * match the best other route ({@link Quoter}). Capped by the solver's capacity.
+   */
+  async quote(amountIn: bigint, gasPrice: bigint, tokenIn: Address = this.cfg.tokens.usdrif, tokenOut: Address = this.cfg.tokens.usdt0): Promise<Verdict<{ candidate: PricedCandidate & { subsidyRoomOut: bigint } }>> {
+    const k = this.kindOfPair(tokenIn, tokenOut);
+    if (!k) return { ok: false, reason: "redeem: not a redeemable pair" };
+    if (k.kind === "rifOut") {
+      const v = await this.quoteRif(amountIn, gasPrice, k);
+      if (v.ok || k.via !== undefined) return v;
+      // A USDRIF → RIF sell the float cannot cover: swap-funded, when RIF is listed.
+      const sk = this.swapKind(tokenOut);
+      return sk && sk.kind === "swapOut" ? this.quoteSwap(amountIn, gasPrice, sk) : v;
+    }
+    if (k.kind === "swapOut") return this.quoteSwap(amountIn, gasPrice, k);
+    if (k.kind === "rifIn") return this.quoteRifIn(amountIn, gasPrice, k);
+    if (k.kind === "usdrifOut") return this.quoteUsdrifOut(amountIn, gasPrice, k);
     const cap = await this.capacity();
     const capOut = [cap.bal, cap.maxFill, cap.window].reduce((a, b) => (a < b ? a : b));
     const value = (amountIn * (10_000n - MOC_FEE_BPS)) / 10_000n / 10n ** 12n;
@@ -571,5 +1166,99 @@ export class RedeemFiller {
     const costOut = await this.deps.rbtcToUsd6(gasPrice * gasUnits + cap.execFee);
     if (costOut === undefined) return { ok: false, reason: "redeem: cannot price gas" };
     return { ok: true, candidate: { strategy: "redeem", delivery: "pull", grossOut: value, capOut, costOut, gasUnits, source: "redemption", subsidyRoomOut: this.subsidyLeftUsd6() } };
+  }
+
+  /** USDRIF → X: the redemption's value, bought as X on the swap's pool. */
+  private async quoteSwap(amountIn: bigint, gasPrice: bigint, k: Extract<RedeemKind, { kind: "swapOut" }>): Promise<Verdict<{ candidate: PricedCandidate & { subsidyRoomOut: bigint } }>> {
+    const { cfg, chain, rc } = this;
+    const value = (amountIn * (10_000n - MOC_FEE_BPS)) / 10_000n / 10n ** 12n;
+    if (value < rc.minFillUsd6) return { ok: false, reason: "redeem: below REDEEM_MIN_FILL_USD" };
+    const cap = await this.capacity();
+    if (cap.rbtc < cap.execFee) return { ok: false, reason: "redeem: solver RBTC float short" };
+    const blocker = await mocRedeemBlocker(chain, cfg, await rifForUsdrif(chain, cfg, amountIn));
+    if (blocker) return { ok: false, reason: `redeem: ${blocker}` };
+    const grossOut = await quoteSingle(chain, cfg, cfg.tokens.usdt0, k.out, k.fee, value);
+    if (grossOut === 0n) return { ok: false, reason: "redeem: the swap pool quotes nothing" };
+    const gasUnits = this.pricedGas(this.shape(k.out), rc.swapGasEstimate);
+    const costUsd6 = await this.deps.rbtcToUsd6(gasPrice * gasUnits + cap.execFee);
+    if (costUsd6 === undefined) return { ok: false, reason: "redeem: cannot price gas" };
+    // The swap's USD₮0 is what the caps bound (with its slippage allowance on top).
+    const capUsd6 = ([cap.bal, cap.maxFill, cap.window].reduce((a, b) => (a < b ? a : b)) * 10_000n) / (10_000n + rc.rifSlippageBps);
+    const toOut = (usd6: bigint) => (usd6 * grossOut) / value;
+    return { ok: true, candidate: { strategy: "redeem", delivery: "pull", grossOut, capOut: toOut(capUsd6), costOut: toOut(costUsd6), gasUnits, source: "redemption", subsidyRoomOut: toOut(this.subsidyLeftUsd6()) } };
+  }
+
+  /** → RIF from the float: the refill floor of the USDRIF the maker's token becomes. */
+  private async quoteRif(amountIn: bigint, gasPrice: bigint, k: Extract<RedeemKind, { kind: "rifOut" }>): Promise<Verdict<{ candidate: PricedCandidate & { subsidyRoomOut: bigint } }>> {
+    const { cfg, chain, rc } = this;
+    const t = cfg.tokens;
+    const rs = rc.rifSlippageBps;
+    const [cap, fund, pACtp, swapped] = await Promise.all([this.capacity(t.rif), this.funderRif(), mocPACtp(chain, cfg), k.via === undefined ? Promise.resolve(amountIn) : quoteSingle(chain, cfg, t.usdt0, t.usdrif, k.via, amountIn)]);
+    const value = (swapped * (10_000n - MOC_FEE_BPS)) / 10_000n / 10n ** 12n;
+    if (value < rc.minFillUsd6) return { ok: false, reason: "redeem: below REDEEM_MIN_FILL_USD" };
+    if (cap.rbtc < cap.execFee) return { ok: false, reason: "redeem: solver RBTC float short" };
+    const minUsdrif = k.via === undefined ? swapped : (swapped * (10_000n - rs)) / 10_000n;
+    const grossOut = RedeemFiller.floorRif((minUsdrif * 10n ** 18n) / pACtp, rs);
+    const capOut = [cap.bal + fund.available, cap.maxFill, cap.window].reduce((a, b) => (a < b ? a : b));
+    if (capOut < grossOut) return { ok: false, reason: `redeem: RIF float (solver + funder) / caps ${fmtUnits(capOut, 18)} below the ticket's ${fmtUnits(grossOut, 18)} RIF` };
+    const blocker = await mocRedeemBlocker(chain, cfg, grossOut);
+    if (blocker) return { ok: false, reason: `redeem: ${blocker}` };
+    const gasUnits = this.pricedGas(this.shape(t.rif, k.via === undefined ? t.usdrif : t.usdt0), rc.rifGasEstimate);
+    const costUsd6 = await this.deps.rbtcToUsd6(gasPrice * gasUnits + cap.execFee);
+    if (costUsd6 === undefined) return { ok: false, reason: "redeem: cannot price gas" };
+    const toRif = (usd6: bigint) => (usd6 * 10n ** 12n * 10n ** 18n) / pACtp;
+    const costOut = toRif(costUsd6);
+    const left = toRif(this.subsidyLeftUsd6());
+    // The fill may never pay more RIF than the refill: the subsidy covers the gas at most.
+    return { ok: true, candidate: { strategy: "redeem", delivery: "pull", grossOut, capOut, costOut, gasUnits, source: "redemption", subsidyRoomOut: left < costOut ? left : costOut } };
+  }
+
+  /** RIF → USD₮0 / X: the RIF's mint value, paid as USD₮0 or bought as X on its pool. */
+  private async quoteRifIn(amountIn: bigint, gasPrice: bigint, k: Extract<RedeemKind, { kind: "rifIn" }>): Promise<Verdict<{ candidate: PricedCandidate & { subsidyRoomOut: bigint } }>> {
+    const { cfg, chain, rc } = this;
+    const t = cfg.tokens;
+    const [cap, pACtp, blocker] = await Promise.all([this.capacity(t.usdt0, OPER_MINT_TP), mocPACtp(chain, cfg), mocMintBlocker(chain, cfg)]);
+    const value = (amountIn * pACtp * (10_000n - MOC_FEE_BPS)) / 10_000n / 10n ** 30n;
+    if (value < rc.minFillUsd6) return { ok: false, reason: "redeem: below REDEEM_MIN_FILL_USD" };
+    if (cap.rbtc < cap.execFee) return { ok: false, reason: "redeem: solver RBTC float short" };
+    if (blocker) return { ok: false, reason: `redeem: ${blocker}` };
+    const grossOut = k.out ? await quoteSingle(chain, cfg, t.usdt0, k.out.token, k.out.fee, value) : value;
+    if (grossOut === 0n) return { ok: false, reason: "redeem: the swap pool quotes nothing" };
+    const gasUnits = this.pricedGas(this.shape(k.out?.token ?? t.usdt0, t.rif), k.out ? rc.swapGasEstimate : rc.mintGasEstimate);
+    const costUsd6 = await this.deps.rbtcToUsd6(gasPrice * gasUnits + cap.execFee);
+    if (costUsd6 === undefined) return { ok: false, reason: "redeem: cannot price gas" };
+    const slip = k.out ? rc.rifSlippageBps : 0n;
+    const capUsd6 = ([cap.bal, cap.maxFill, cap.window].reduce((a, b) => (a < b ? a : b)) * 10_000n) / (10_000n + slip);
+    const toOut = (usd6: bigint) => (usd6 * grossOut) / value;
+    return { ok: true, candidate: { strategy: "redeem", delivery: "pull", grossOut, capOut: toOut(capUsd6), costOut: toOut(costUsd6), gasUnits, source: "mint", subsidyRoomOut: toOut(this.subsidyLeftUsd6()) } };
+  }
+
+  /** → USDRIF from the float: the refill floor of the RIF the maker's token becomes, minted. */
+  private async quoteUsdrifOut(amountIn: bigint, gasPrice: bigint, k: Extract<RedeemKind, { kind: "usdrifOut" }>): Promise<Verdict<{ candidate: PricedCandidate & { subsidyRoomOut: bigint } }>> {
+    const { cfg, chain, rc } = this;
+    const t = cfg.tokens;
+    const rs = rc.rifSlippageBps;
+    const [cap, fund, pACtp, swapped, blocker] = await Promise.all([
+      this.capacity(t.usdrif, OPER_MINT_TP),
+      this.funderAvailable(t.usdrif),
+      mocPACtp(chain, cfg),
+      k.via === undefined ? Promise.resolve(amountIn) : quoteSingle(chain, cfg, t.usdt0, t.rif, k.via, amountIn),
+      mocMintBlocker(chain, cfg),
+    ]);
+    const value = (swapped * pACtp * (10_000n - MOC_FEE_BPS)) / 10_000n / 10n ** 30n;
+    if (value < rc.minFillUsd6) return { ok: false, reason: "redeem: below REDEEM_MIN_FILL_USD" };
+    if (cap.rbtc < cap.execFee) return { ok: false, reason: "redeem: solver RBTC float short" };
+    if (blocker) return { ok: false, reason: `redeem: ${blocker}` };
+    const minRif = k.via === undefined ? swapped : (swapped * (10_000n - rs)) / 10_000n;
+    const grossOut = RedeemFiller.floorRif((minRif * pACtp) / 10n ** 18n, rs);
+    const capOut = [cap.bal + fund.available, cap.maxFill, cap.window].reduce((a, b) => (a < b ? a : b));
+    if (capOut < grossOut) return { ok: false, reason: `redeem: USDRIF float (solver + funder) / caps ${fmtUnits(capOut, 18)} below the ticket's ${fmtUnits(grossOut, 18)} USDRIF` };
+    const gasUnits = this.pricedGas(this.shape(t.usdrif, k.via === undefined ? t.rif : t.usdt0), k.via === undefined ? rc.mintGasEstimate : rc.swapGasEstimate);
+    const costUsd6 = await this.deps.rbtcToUsd6(gasPrice * gasUnits + cap.execFee);
+    if (costUsd6 === undefined) return { ok: false, reason: "redeem: cannot price gas" };
+    const costOut = costUsd6 * 10n ** 12n;
+    const left = this.subsidyLeftUsd6() * 10n ** 12n;
+    // As on the RIF buys: never more USDRIF than the refill; the subsidy covers the gas at most.
+    return { ok: true, candidate: { strategy: "redeem", delivery: "pull", grossOut, capOut, costOut, gasUnits, source: "mint", subsidyRoomOut: left < costOut ? left : costOut } };
   }
 }

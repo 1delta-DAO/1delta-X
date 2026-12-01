@@ -6,7 +6,7 @@ import {PackedEncode} from "@coretest/shared/PackedEncode.sol";
 import {IERC20} from "forge-std/interfaces/IERC20.sol";
 
 import {Order, OrderSide, Item, Validator, LegIn, LegOut} from "@core/settlement/Settlement.sol";
-import {UsdrifInventorySolver} from "@solvers/inventory/UsdrifInventorySolver.sol";
+import {RootstockInventorySolver} from "@solvers/inventory/RootstockInventorySolver.sol";
 
 import {IMocQueue} from "../../modules/redeem/usdrif/src/interfaces/IMoc.sol";
 import {UsdrifForkBase} from "../../modules/redeem/usdrif/test/shared/UsdrifForkBase.t.sol";
@@ -61,7 +61,7 @@ contract MockVenue {
 /// Verified routing facts at the pinned block (8_920_000): SwapRouter02 (Oku
 /// deployment, factory 0xaF37...aD82) and a direct RIF/USDT0 0.3% pool that
 /// quotes ~956 USDT0 for the ~14.6k RIF a $1000 redemption yields.
-contract UsdrifInventorySolverTest is UsdrifForkBase {
+contract RootstockInventorySolverTest is UsdrifForkBase {
     /// @dev Uniswap v3 SwapRouter02 on Rootstock (verified: factory() matches the
     ///      plan's QuoterV2). The 02 variant — its params carry no deadline.
     address internal constant SWAP_ROUTER_02 = 0x0B14ff67f0014046b4b99057Aec4509640b3947A;
@@ -82,7 +82,7 @@ contract UsdrifInventorySolverTest is UsdrifForkBase {
     /// @dev USDT0→USDRIF fill floor: ≥ 1 USDRIF (18 dec) per USDT0 (6 dec) paid.
     uint256 constant USDT0_USDRIF_MIN_RATE = 1e30;
 
-    UsdrifInventorySolver inv;
+    RootstockInventorySolver inv;
     address operator = makeAddr("operator");
 
     receive() external payable {} // for the RBTC withdraw test
@@ -90,7 +90,7 @@ contract UsdrifInventorySolverTest is UsdrifForkBase {
     function setUp() public override {
         super.setUp();
 
-        inv = new UsdrifInventorySolver(
+        inv = new RootstockInventorySolver(
             address(permit3), address(settlement), SWAP_ROUTER_02, MOC_CORE, MOC_QUEUE, USDRIF, USDT0
         );
         inv.setOperator(operator, true);
@@ -261,22 +261,22 @@ contract UsdrifInventorySolverTest is UsdrifForkBase {
         address stranger = makeAddr("stranger");
 
         vm.startPrank(stranger);
-        vm.expectRevert(UsdrifInventorySolver.NotOperator.selector);
+        vm.expectRevert(RootstockInventorySolver.NotOperator.selector);
         inv.executeFill(order, sig, USDRIF_IN, NO_BOUND);
-        vm.expectRevert(UsdrifInventorySolver.NotOperator.selector);
+        vm.expectRevert(RootstockInventorySolver.NotOperator.selector);
         inv.initiateRedemption(1e18, 1);
-        vm.expectRevert(UsdrifInventorySolver.NotOperator.selector);
+        vm.expectRevert(RootstockInventorySolver.NotOperator.selector);
         inv.sell(SWAP_ROUTER_02, RIF, USDT0, 1e18, 0, "");
         vm.stopPrank();
 
         vm.startPrank(operator);
-        vm.expectRevert(UsdrifInventorySolver.NotOwner.selector);
+        vm.expectRevert(RootstockInventorySolver.NotOwner.selector);
         inv.withdraw(USDT0, 1, operator);
-        vm.expectRevert(UsdrifInventorySolver.NotOwner.selector);
+        vm.expectRevert(RootstockInventorySolver.NotOwner.selector);
         inv.setOperator(stranger, true);
-        vm.expectRevert(UsdrifInventorySolver.NotOwner.selector);
+        vm.expectRevert(RootstockInventorySolver.NotOwner.selector);
         inv.setAggregator(stranger, true);
-        vm.expectRevert(UsdrifInventorySolver.NotOwner.selector);
+        vm.expectRevert(RootstockInventorySolver.NotOwner.selector);
         inv.execute(USDT0, "");
         vm.stopPrank();
     }
@@ -286,7 +286,7 @@ contract UsdrifInventorySolverTest is UsdrifForkBase {
     /// calldata from the solver's identity.
     function test_sell_blocksNonWhitelistedVenue() public {
         vm.prank(operator);
-        vm.expectRevert(UsdrifInventorySolver.AggregatorNotAllowed.selector);
+        vm.expectRevert(RootstockInventorySolver.AggregatorNotAllowed.selector);
         inv.sell(address(permit3), RIF, USDT0, 1e18, 0, "");
 
         // Whitelisting is what flips the switch (owner-gated, tested above).
@@ -294,7 +294,7 @@ contract UsdrifInventorySolverTest is UsdrifForkBase {
         inv.setAggregator(address(venue), true);
         inv.setAggregator(address(venue), false);
         vm.prank(operator);
-        vm.expectRevert(UsdrifInventorySolver.AggregatorNotAllowed.selector);
+        vm.expectRevert(RootstockInventorySolver.AggregatorNotAllowed.selector);
         inv.sell(address(venue), RIF, USDT0, 1e18, 0, "");
     }
 
@@ -312,7 +312,7 @@ contract UsdrifInventorySolverTest is UsdrifForkBase {
         vm.prank(operator);
         vm.expectRevert(
             abi.encodeWithSelector(
-                UsdrifInventorySolver.RateTooLow.selector, 0, uint256(1_000e18), uint256(RIF_USDT0_MIN_RATE)
+                RootstockInventorySolver.RateTooLow.selector, 0, uint256(1_000e18), uint256(RIF_USDT0_MIN_RATE)
             )
         );
         inv.sell(address(venue), RIF, USDT0, 1_000e18, 1, rugData);
@@ -323,7 +323,7 @@ contract UsdrifInventorySolverTest is UsdrifForkBase {
         vm.prank(operator);
         vm.expectRevert(
             abi.encodeWithSelector(
-                UsdrifInventorySolver.RateTooLow.selector, 0, uint256(1_000e18), uint256(RIF_USDT0_MIN_RATE)
+                RootstockInventorySolver.RateTooLow.selector, 0, uint256(1_000e18), uint256(RIF_USDT0_MIN_RATE)
             )
         );
         inv.sell(address(venue), RIF, USDT0, 1_000e18, 0, rugData);
@@ -334,7 +334,7 @@ contract UsdrifInventorySolverTest is UsdrifForkBase {
         MockVenue fair = _fairVenue();
         vm.prank(operator);
         vm.expectRevert(
-            abi.encodeWithSelector(UsdrifInventorySolver.InsufficientOutput.selector, uint256(65e6), uint256(70e6))
+            abi.encodeWithSelector(RootstockInventorySolver.InsufficientOutput.selector, uint256(65e6), uint256(70e6))
         );
         inv.sell(address(fair), RIF, USDT0, 1_000e18, 70e6, _mockSwap(RIF, 1_000e18, USDT0, 65e6, address(inv)));
     }
@@ -372,7 +372,7 @@ contract UsdrifInventorySolverTest is UsdrifForkBase {
         vm.prank(operator);
         vm.expectRevert(
             abi.encodeWithSelector(
-                UsdrifInventorySolver.OutflowCapExceeded.selector, USDT0, INVENTORY, uint256(1_000e6)
+                RootstockInventorySolver.OutflowCapExceeded.selector, USDT0, INVENTORY, uint256(1_000e6)
             )
         );
         inv.executeFill(rug, sig, USDRIF_IN, NO_BOUND);
@@ -414,7 +414,7 @@ contract UsdrifInventorySolverTest is UsdrifForkBase {
         bytes memory sig = _sign(rug);
 
         vm.prank(operator);
-        vm.expectRevert(abi.encodeWithSelector(UsdrifInventorySolver.FillRouteNotAllowed.selector, USDT0, RIF));
+        vm.expectRevert(abi.encodeWithSelector(RootstockInventorySolver.FillRouteNotAllowed.selector, USDT0, RIF));
         inv.executeFill(rug, sig, 1, NO_BOUND);
         assertEq(IERC20(USDT0).balanceOf(address(inv)), INVENTORY, "inventory untouched");
     }
@@ -428,7 +428,7 @@ contract UsdrifInventorySolverTest is UsdrifForkBase {
         vm.prank(operator);
         vm.expectRevert(
             abi.encodeWithSelector(
-                UsdrifInventorySolver.FillRateTooLow.selector, uint256(1), USDT0_OUT, USDT0_USDRIF_MIN_RATE
+                RootstockInventorySolver.FillRateTooLow.selector, uint256(1), USDT0_OUT, USDT0_USDRIF_MIN_RATE
             )
         );
         inv.executeFill(rug, sig, 1, NO_BOUND);
@@ -444,7 +444,7 @@ contract UsdrifInventorySolverTest is UsdrifForkBase {
         bytes memory sig = _sign(o);
 
         vm.prank(operator);
-        vm.expectRevert(UsdrifInventorySolver.UnsupportedFillShape.selector);
+        vm.expectRevert(RootstockInventorySolver.UnsupportedFillShape.selector);
         inv.executeFill(o, sig, USDRIF_IN, NO_BOUND);
     }
 
@@ -464,7 +464,7 @@ contract UsdrifInventorySolverTest is UsdrifForkBase {
 
         vm.expectRevert(
             abi.encodeWithSelector(
-                UsdrifInventorySolver.OutflowWindowExceeded.selector,
+                RootstockInventorySolver.OutflowWindowExceeded.selector,
                 USDT0,
                 2 * USDT0_OUT,
                 USDT0_OUT + USDT0_OUT / 2
@@ -491,7 +491,7 @@ contract UsdrifInventorySolverTest is UsdrifForkBase {
         bytes memory sig = _sign(o);
         vm.prank(operator);
         vm.expectRevert(
-            abi.encodeWithSelector(UsdrifInventorySolver.OutflowWindowExceeded.selector, USDT0, USDT0_OUT, uint256(0))
+            abi.encodeWithSelector(RootstockInventorySolver.OutflowWindowExceeded.selector, USDT0, USDT0_OUT, uint256(0))
         );
         inv.executeFill(o, sig, USDRIF_IN, NO_BOUND);
     }
@@ -500,7 +500,7 @@ contract UsdrifInventorySolverTest is UsdrifForkBase {
     /// limit is refused rather than silently capped.
     function test_outflowLimit_aboveUint96_reverts() public {
         uint256 tooBig = uint256(type(uint96).max) + 1;
-        vm.expectRevert(abi.encodeWithSelector(UsdrifInventorySolver.OutflowLimitTooLarge.selector, tooBig));
+        vm.expectRevert(abi.encodeWithSelector(RootstockInventorySolver.OutflowLimitTooLarge.selector, tooBig));
         inv.setOutflowLimit(USDT0, tooBig);
         inv.setOutflowLimit(USDT0, type(uint96).max);
         assertEq(inv.outflowLimit(USDT0), type(uint96).max, "max representable limit accepted");
@@ -527,7 +527,7 @@ contract UsdrifInventorySolverTest is UsdrifForkBase {
         vm.prank(operator);
         vm.expectRevert(
             abi.encodeWithSelector(
-                UsdrifInventorySolver.OutflowWindowExceeded.selector, USDT0, 2 * USDT0_OUT, USDT0_OUT + 1
+                RootstockInventorySolver.OutflowWindowExceeded.selector, USDT0, 2 * USDT0_OUT, USDT0_OUT + 1
             )
         );
         inv.executeFill(b, sigB, USDRIF_IN, NO_BOUND);
@@ -535,9 +535,9 @@ contract UsdrifInventorySolverTest is UsdrifForkBase {
 
     function test_fillRouteAndWindow_ownerOnly() public {
         vm.startPrank(operator);
-        vm.expectRevert(UsdrifInventorySolver.NotOwner.selector);
+        vm.expectRevert(RootstockInventorySolver.NotOwner.selector);
         inv.setFillRoute(USDT0, USDRIF, 1);
-        vm.expectRevert(UsdrifInventorySolver.NotOwner.selector);
+        vm.expectRevert(RootstockInventorySolver.NotOwner.selector);
         inv.setOutflowLimit(USDT0, type(uint256).max);
         vm.stopPrank();
     }
@@ -545,7 +545,7 @@ contract UsdrifInventorySolverTest is UsdrifForkBase {
     /// Operators cannot raise their own ceiling.
     function test_operator_cannotRaiseTheCap() public {
         vm.prank(operator);
-        vm.expectRevert(UsdrifInventorySolver.NotOwner.selector);
+        vm.expectRevert(RootstockInventorySolver.NotOwner.selector);
         inv.setMaxOutflowPerFill(USDT0, type(uint256).max);
     }
 
@@ -588,7 +588,7 @@ contract UsdrifInventorySolverTest is UsdrifForkBase {
         );
 
         vm.prank(operator);
-        vm.expectRevert(abi.encodeWithSelector(UsdrifInventorySolver.RouteNotAllowed.selector, USDT0, RIF));
+        vm.expectRevert(abi.encodeWithSelector(RootstockInventorySolver.RouteNotAllowed.selector, USDT0, RIF));
         inv.sell(SWAP_ROUTER_02, USDT0, RIF, type(uint256).max, 0, drain);
 
         // Owner opens USDT0→RIF (≥ 10 RIF per USDT0: 10e18 * 1e18 / 1e6 = 1e31)
@@ -614,7 +614,7 @@ contract UsdrifInventorySolverTest is UsdrifForkBase {
         );
         vm.prank(operator);
         vm.expectRevert(
-            abi.encodeWithSelector(UsdrifInventorySolver.RateTooLow.selector, 0, uint256(500e6), uint256(1e31))
+            abi.encodeWithSelector(RootstockInventorySolver.RateTooLow.selector, 0, uint256(500e6), uint256(1e31))
         );
         inv.sell(SWAP_ROUTER_02, USDT0, RIF, type(uint256).max, 0, drainBudget);
 
@@ -631,13 +631,13 @@ contract UsdrifInventorySolverTest is UsdrifForkBase {
         deal(RIF, address(inv), 1_000e18);
 
         vm.prank(operator);
-        vm.expectRevert(abi.encodeWithSelector(UsdrifInventorySolver.RouteNotAllowed.selector, RIF, USDRIF));
+        vm.expectRevert(abi.encodeWithSelector(RootstockInventorySolver.RouteNotAllowed.selector, RIF, USDRIF));
         inv.sell(address(venue), RIF, USDRIF, 1_000e18, 0, _mockSwap(RIF, 1_000e18, USDRIF, 1e18, address(inv)));
 
         vm.prank(operator);
         vm.expectRevert(
             abi.encodeWithSelector(
-                UsdrifInventorySolver.RateTooLow.selector, 0, uint256(1_000e18), uint256(RIF_USDT0_MIN_RATE)
+                RootstockInventorySolver.RateTooLow.selector, 0, uint256(1_000e18), uint256(RIF_USDT0_MIN_RATE)
             )
         );
         inv.sell(address(venue), RIF, USDT0, 1_000e18, 0, _mockSwap(RIF, 1_000e18, USDRIF, 1e18, address(inv)));
@@ -646,7 +646,7 @@ contract UsdrifInventorySolverTest is UsdrifForkBase {
         vm.prank(operator);
         vm.expectRevert(
             abi.encodeWithSelector(
-                UsdrifInventorySolver.RateTooLow.selector, 0, uint256(1_000e18), uint256(RIF_USDT0_MIN_RATE)
+                RootstockInventorySolver.RateTooLow.selector, 0, uint256(1_000e18), uint256(RIF_USDT0_MIN_RATE)
             )
         );
         inv.sell(address(venue), RIF, USDT0, 1_000e18, 0, _mockSwap(RIF, 1_000e18, USDT0, 65e6, operator));
@@ -662,7 +662,7 @@ contract UsdrifInventorySolverTest is UsdrifForkBase {
         vm.prank(operator);
         vm.expectRevert(
             abi.encodeWithSelector(
-                UsdrifInventorySolver.RateTooLow.selector,
+                RootstockInventorySolver.RateTooLow.selector,
                 uint256(60e6 - 1),
                 uint256(1_000e18),
                 uint256(RIF_USDT0_MIN_RATE)
@@ -687,7 +687,7 @@ contract UsdrifInventorySolverTest is UsdrifForkBase {
         vm.prank(operator);
         vm.expectRevert(
             abi.encodeWithSelector(
-                UsdrifInventorySolver.SellCapExceeded.selector, RIF, uint256(1_000e18), uint256(400e18)
+                RootstockInventorySolver.SellCapExceeded.selector, RIF, uint256(1_000e18), uint256(400e18)
             )
         );
         inv.sell(address(venue), RIF, USDT0, 1_000e18, 0, _mockSwap(RIF, 1_000e18, USDT0, 65e6, address(inv)));
@@ -709,7 +709,7 @@ contract UsdrifInventorySolverTest is UsdrifForkBase {
         deal(RIF, address(inv), 1_000e18);
 
         vm.expectEmit(address(inv));
-        emit UsdrifInventorySolver.Sold(address(venue), RIF, USDT0, 1_000e18, 65e6);
+        emit RootstockInventorySolver.Sold(address(venue), RIF, USDT0, 1_000e18, 65e6);
         vm.prank(operator);
         uint256 out = inv.sell(
             address(venue), RIF, USDT0, type(uint256).max, 64e6, _mockSwap(RIF, 1_000e18, USDT0, 65e6, address(inv))
@@ -724,12 +724,12 @@ contract UsdrifInventorySolverTest is UsdrifForkBase {
     /// owner-only.
     function test_sellRoute_closeAndAccess() public {
         vm.prank(operator);
-        vm.expectRevert(UsdrifInventorySolver.NotOwner.selector);
+        vm.expectRevert(RootstockInventorySolver.NotOwner.selector);
         inv.setSellRoute(USDT0, RIF, 1, type(uint128).max);
 
         inv.setSellRoute(RIF, USDT0, 0, RIF_SELL_BUDGET);
         vm.prank(operator);
-        vm.expectRevert(abi.encodeWithSelector(UsdrifInventorySolver.RouteNotAllowed.selector, RIF, USDT0));
+        vm.expectRevert(abi.encodeWithSelector(RootstockInventorySolver.RouteNotAllowed.selector, RIF, USDT0));
         inv.sell(SWAP_ROUTER_02, RIF, USDT0, 1, 0, "");
     }
 
@@ -741,25 +741,25 @@ contract UsdrifInventorySolverTest is UsdrifForkBase {
         address[8] memory forbidden =
             [address(0), address(inv), address(permit3), address(settlement), MOC_CORE, MOC_QUEUE, USDRIF, USDT0];
         for (uint256 i; i < forbidden.length; ++i) {
-            vm.expectRevert(abi.encodeWithSelector(UsdrifInventorySolver.ForbiddenAggregator.selector, forbidden[i]));
+            vm.expectRevert(abi.encodeWithSelector(RootstockInventorySolver.ForbiddenAggregator.selector, forbidden[i]));
             inv.setAggregator(forbidden[i], true);
             inv.setAggregator(forbidden[i], false); // revocation never refused
         }
         // RIF became a known token through its sell route.
-        vm.expectRevert(abi.encodeWithSelector(UsdrifInventorySolver.ForbiddenAggregator.selector, RIF));
+        vm.expectRevert(abi.encodeWithSelector(RootstockInventorySolver.ForbiddenAggregator.selector, RIF));
         inv.setAggregator(RIF, true);
 
         // Other direction: a whitelisted venue can't become a route token or
         // fill inventory, and a pair must be two distinct tokens.
-        vm.expectRevert(abi.encodeWithSelector(UsdrifInventorySolver.ForbiddenToken.selector, SWAP_ROUTER_02));
+        vm.expectRevert(abi.encodeWithSelector(RootstockInventorySolver.ForbiddenToken.selector, SWAP_ROUTER_02));
         inv.setSellRoute(RIF, SWAP_ROUTER_02, 1, 1);
-        vm.expectRevert(abi.encodeWithSelector(UsdrifInventorySolver.ForbiddenToken.selector, SWAP_ROUTER_02));
+        vm.expectRevert(abi.encodeWithSelector(RootstockInventorySolver.ForbiddenToken.selector, SWAP_ROUTER_02));
         inv.setupTokenApproval(SWAP_ROUTER_02);
-        vm.expectRevert(abi.encodeWithSelector(UsdrifInventorySolver.ForbiddenToken.selector, RIF));
+        vm.expectRevert(abi.encodeWithSelector(RootstockInventorySolver.ForbiddenToken.selector, RIF));
         inv.setSellRoute(RIF, RIF, 1, 1);
 
-        vm.expectRevert(abi.encodeWithSelector(UsdrifInventorySolver.ForbiddenAggregator.selector, address(permit3)));
-        new UsdrifInventorySolver(
+        vm.expectRevert(abi.encodeWithSelector(RootstockInventorySolver.ForbiddenAggregator.selector, address(permit3)));
+        new RootstockInventorySolver(
             address(permit3), address(settlement), address(permit3), MOC_CORE, MOC_QUEUE, USDRIF, USDT0
         );
     }
@@ -775,7 +775,7 @@ contract UsdrifInventorySolverTest is UsdrifForkBase {
             abi.encodeCall(MockVenue.swap, (RIF, 150e18, USDT0, 10e6, address(inv)));
         vm.prank(operator);
         vm.expectRevert(
-            abi.encodeWithSelector(UsdrifInventorySolver.OutflowWindowExceeded.selector, RIF, 150e18, uint256(100e18))
+            abi.encodeWithSelector(RootstockInventorySolver.OutflowWindowExceeded.selector, RIF, 150e18, uint256(100e18))
         );
         inv.sell(address(venue), RIF, USDT0, 150e18, 0, data);
     }
@@ -784,27 +784,27 @@ contract UsdrifInventorySolverTest is UsdrifForkBase {
         address nominee = makeAddr("nominee");
 
         vm.prank(operator);
-        vm.expectRevert(UsdrifInventorySolver.NotOwner.selector);
+        vm.expectRevert(RootstockInventorySolver.NotOwner.selector);
         inv.transferOwnership(operator);
 
         vm.expectEmit(address(inv));
-        emit UsdrifInventorySolver.OwnershipTransferStarted(address(this), nominee);
+        emit RootstockInventorySolver.OwnershipTransferStarted(address(this), nominee);
         inv.transferOwnership(nominee);
         assertEq(inv.owner(), address(this), "owner unchanged until accepted");
         assertEq(inv.pendingOwner(), nominee, "nominee pending");
 
         vm.prank(operator);
-        vm.expectRevert(UsdrifInventorySolver.NotPendingOwner.selector);
+        vm.expectRevert(RootstockInventorySolver.NotPendingOwner.selector);
         inv.acceptOwnership();
 
         vm.expectEmit(address(inv));
-        emit UsdrifInventorySolver.OwnershipTransferred(address(this), nominee);
+        emit RootstockInventorySolver.OwnershipTransferred(address(this), nominee);
         vm.prank(nominee);
         inv.acceptOwnership();
         assertEq(inv.owner(), nominee, "nominee is owner");
         assertEq(inv.pendingOwner(), address(0), "nomination consumed");
 
-        vm.expectRevert(UsdrifInventorySolver.NotOwner.selector);
+        vm.expectRevert(RootstockInventorySolver.NotOwner.selector);
         inv.setOperator(address(this), true);
     }
 }
@@ -812,9 +812,9 @@ contract UsdrifInventorySolverTest is UsdrifForkBase {
 /// @dev A contract operator — the shape that let a per-call cap be looped inside
 ///      one transaction.
 contract LoopOperator {
-    UsdrifInventorySolver internal immutable inv;
+    RootstockInventorySolver internal immutable inv;
 
-    constructor(UsdrifInventorySolver inv_) {
+    constructor(RootstockInventorySolver inv_) {
         inv = inv_;
     }
 

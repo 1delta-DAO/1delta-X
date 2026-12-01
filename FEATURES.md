@@ -540,7 +540,7 @@ references the new module address in the order it signs.
 **Reference solvers** ([`packages/solvers`](packages/solvers/README.md)). Each
 defends its balance one of three ways — a balance floor, delta-scoped per-fill
 approvals plus operator gating (`AggregatorFillSolver`), or operator gating plus
-owner budgets (`UsdrifInventorySolver`); the flash family relies on holding nothing
+owner budgets (`RootstockInventorySolver`); the flash family relies on holding nothing
 between fills (exhaustive sweeps, SETTLE items refused). See SECURITY.md:
 
 | Order shape | Zero-inventory filler |
@@ -559,7 +559,7 @@ between fills (exhaustive sweeps, SETTLE items refused). See SECURITY.md:
   `matchSettle` races (`filled` only; `settleMatchWithNonces` adds the nonce
   guard). Constructor `(settlement, operators)`; PRESEND plans refused. Never name
   an open instance as `exclusiveFiller`, in a `FILLER_SET` or a filler-keyed gate.
-- `UsdrifInventorySolver` — the principal (inventory-holding) case, for fills
+- `RootstockInventorySolver` — the principal (inventory-holding) case, for fills
   whose recycle leg cannot complete inside the fill transaction.
 
 **Off-chain stack**

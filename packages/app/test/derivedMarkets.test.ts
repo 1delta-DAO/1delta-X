@@ -15,9 +15,6 @@ describe("markets follow the user's token pair: a pool market, else a route via 
     expect([m.base, m.quote]).toEqual(["WRBTC", "USDRIF"]);
     expect(m.via!.map((h) => `${h.base}/${h.quote}`)).toEqual(["WRBTC/USD₮0", "USDRIF/USD₮0"]);
     expect(m.pools.map((p) => p.address)).toEqual(m.via!.flatMap((h) => h.pools.map((p) => p.address)));
-    // RIFPro has a pool only against RIF: routed via RIF.
-    const rifp = marketFor(30, "RIFP", "USD₮0")!;
-    expect(rifp.via!.map((h) => `${h.base}/${h.quote}`)).toEqual(["RIFP/RIF", "RIF/USD₮0"]);
   });
 
   it("derived markets are stable objects and resolve back from their id", () => {
@@ -27,8 +24,8 @@ describe("markets follow the user's token pair: a pool market, else a route via 
   });
 
   it("a pair no single hub connects is not offered", () => {
-    expect(marketFor(30, "USDC.e", "RIFP")).toBeUndefined();
-    expect(pairsWith(30, "USDC.e")).not.toContain("RIFP");
+    expect(marketFor(30, "USDC.e", "USDT")).toBeUndefined();
+    expect(pairsWith(30, "USDC.e")).not.toContain("USDT");
   });
 
   it("every Rootstock token trades against USD₮0 or WRBTC, directly or routed", () => {

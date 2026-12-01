@@ -130,19 +130,55 @@ filler can only be filled by v2 until they expire: market orders within 5 minute
 orders up to 7 days. Retained spread on v3 is paid out with
 `sweepAll(tokens, to, 1)`; `e2e/sweep-solver.sh` does this.
 
-## UsdrifInventorySolver (task 32 Part 1) — NOT YET DEPLOYED (script ready)
+## RootstockInventorySolver (task 32) — DEPLOYED 2026-12-01
+
+| contract | address | tx (block) |
+| --- | --- | --- |
+| RootstockInventorySolver | `0x8EbfD8ee6736B5797D77b1B5B22EBe7B668e2743` | `0x46b563698c8bf2ed0fb3cddadcbbd99b9e6a021f9ae55ffcc8bd91796b4416c0` (block 9,459,761) |
+
+Owner = deployer `0x00001d4754680958E7f8fe42D60842Ebde4Cb30D`; operator and funder =
+`0xcafe35944e3195d59b4a354Ea23D60a0445c083a`; `usdt0()` = USD₮0, `rif()` = RIF; runtime
+20,668 B. Whole script: 5,569,386 gas, 0.000145 RBTC at 26.07 Mwei. Deployed unfunded
+(FUND_USDT0 / FUND_RBTC_WEI = 0). The filler names it in `wrangler.toml` (`REDEEM_SOLVER`).
 
 Redemption-backed USDRIF sells: `executeFillAndRedeem` pays the maker from the solver's
 USD₮0 float and `redeemTP`s the received USDRIF at MoC in the same transaction
-(`packages/solvers/src/inventory/UsdrifInventorySolver.sol`, unchanged since b23ec90).
+(`packages/solvers/src/inventory/RootstockInventorySolver.sol`).
+
+**Changed since b23ec90 (2026-11-26), core-compatible:** the USDRIF → MoC approval is one
+standing max grant from the constructor instead of an approve per fill (−25k execution gas
+per fill: 414,865 → 389,678 on the live fork), and two new operator entries,
+`executeSwapFill` / `executeSwapFillAndRedeem`, pay a USDRIF seller in ANY token a
+whitelisted venue can buy: a `SwapLeg` spends the solver's USD₮0 in the fill tx, the fill
+pays the maker out of the swap's proceeds (never older inventory: `SwapShortOfFill`), and
+the whole fill is checked as USD₮0 → USDRIF against the same `fillMinRate`, per-fill cap
+and hourly budget. Live-fork gas: 541k (USDRIF → WRBTC, pull) / 586k (USDRIF → RIF,
+direct). A third entry, `executeFillSwapAndRedeem`, sells RIF out of the solver's RIF float
+(the redemptions' proceeds) to a maker paying USD₮0 or USDRIF and refills it in the same tx:
+the USD₮0 is swapped to USDRIF (allowance = exactly what the fill brought in), the USDRIF
+is redeemed, and the contract refuses a `qACmin` below the RIF paid (`RefillBelowPayout`).
+Live-fork gas 397k (USDRIF → RIF) / 525k (USD₮0 → RIF).
+
+**Mint mirror (2026-12-01).** Every redeem entry has a MoC `mintTP` twin, so a fill touching
+RIF or USDRIF converts through MoC in its own tx whichever way it goes:
+`executeFillAndMint` / `executeSwapFillAndMint` take a maker's RIF for USD₮0 (or a token
+bought with it) and mint the RIF to USDRIF; `executeFillSwapAndMint` pays a USDRIF buyer
+(paying RIF, or USD₮0 swapped to RIF) out of the solver's USDRIF float and mints it back
+(`qTP ≥` the payout, `RefillBelowPayout`). A fill that RECEIVES RIF must pay USD₮0 and is
+checked against MoC's `getPACtp` (`BelowMocValue`), as is every float fill in either
+direction; USDRIF, like RIF, now leaves in a fill only through that checked path, and a
+redemption escrows only the USDRIF its own fill brought in (the float is never swept).
+Live-fork execution gas: 442k (RIF → USD₮0), 580k (RIF → WRBTC), 400k (RIF → USDRIF),
+537k (USD₮0 → USDRIF). The filler's redeem strategy (`packages/beta-filler/src/redeem.ts`)
+drives all six entries and quotes them.
 
 **Compatibility with the live core (checked 2026-11-25).** `git diff b23ec90 HEAD --
 packages/core/src` touches only `Batch.sol` (`matchSettle`: the task-31 pull rule and
 delivery ledger) and comments in `Base.sol` / `Structs.sol`. `fill`, `fillWithCallback`,
 `CallbackMode`, the packed `Order` and the `PackedArrays*` / `DutchAuction` libraries the
-solver compiles against are byte-for-byte the b23ec90 sources, and the solver itself has
-no commit since. Proven against the LIVE addresses by
-`packages/solvers/test/UsdrifInventorySolverLive.fork.t.sol` (block 9,443,000; orders
+solver compiles against are byte-for-byte the b23ec90 sources (the solver's own changes are
+listed above). Proven against the LIVE addresses by
+`packages/solvers/test/RootstockInventorySolverLive.fork.t.sol` (block 9,443,000; orders
 hashed by the live lens and signed for the live domain): the app's pull market and limit
 shapes through `fill`, a direct order through `fillWithCallback(…, PreDeliveryTyped)` and
 the live executor, `RedemptionInitiated` in the fill tx, solver USDRIF 0 afterwards, the
@@ -154,30 +190,38 @@ dry run first — without `--broadcast` forge simulates every call against the l
 and the script reads every knob back):
 
 ```sh
-FOUNDRY_PROFILE=solvers-deploy forge script packages/solvers/script/DeployUsdrifInventorySolver.s.sol \
+FOUNDRY_PROFILE=solvers-deploy forge script packages/solvers/script/DeployRootstockInventorySolver.s.sol \
   --rpc-url https://public-node.rsk.co --account deployer \
   --sender 0x00001d4754680958E7f8fe42D60842Ebde4Cb30D --legacy          # add --broadcast to send
 forge verify-contract --verifier sourcify --chain 30 <address> \
-  packages/solvers/src/inventory/UsdrifInventorySolver.sol:UsdrifInventorySolver   # the 2026-10-09 workaround
+  packages/solvers/src/inventory/RootstockInventorySolver.sol:RootstockInventorySolver   # the 2026-10-09 workaround
 ```
 
-The dry run (2026-11-25) estimated 5,011,147 gas ≈ 0.000131 RBTC at 26.07 Mwei; the deployer
-held ~0.0000238 RBTC after the 2026-10-15 deploy — top it up first.
+The dry run (2026-12-01, with the mint entries and the USDRIF routes; "configuration
+verified") estimated 7,512,548 gas ≈ 0.000183 RBTC at 24.41 Mwei; the deployer held 0.000258
+RBTC. Runtime 20,668 B: `foundry.toml` pins this contract to its own via-IR compiler profile
+at runs 10,000 (`compilation_restrictions`), because at the profile's runs 1,000,000 it is
+25,312 B, 736 over EIP-170; the live-fork gas at runs 10k is within ±0.3k of runs 1M.
 
 The calls it sends, in order (every limit fails closed until set):
 
 | call | value | why |
 | --- | --- | --- |
-| constructor | `(Permit3, Settlement, SwapRouter02 0x0B14…947A, MoC core 0xA270…A36A, MoC queue 0x47f5…3Bf1, USDRIF, USD₮0)` | also runs `setupTokenApproval(USD₮0)` (USD₮0 → Permit3 max, `Permit3.approveToken(Settlement, USD₮0)`) and whitelists SwapRouter02 — inert: no sell route is set |
+| constructor | `(Permit3, Settlement, SwapRouter02 0x0B14…947A, MoC core 0xA270…A36A, MoC queue 0x47f5…3Bf1, USDRIF, USD₮0)` | also runs `setupTokenApproval(USD₮0)` (USD₮0 → Permit3 max, `Permit3.approveToken(Settlement, USD₮0)`), approves USDRIF and RIF → MoC core max once each (redemptions, mints), and whitelists SwapRouter02 — the venue of swap-funded fills; `sell` stays closed (no sell route) |
 | `setOperator(0xcafe35944e3195d59b4a354Ea23D60a0445c083a, true)` | operator EOA | the filler's key sends `executeFillAndRedeem` |
+| `setFunder(0xcafe…)` | the operator EOA | lends RIF and USDRIF float fills their shortfall; `returnToFunder` pays back exactly the loan |
+| `setupTokenApproval(WRBTC)`, `(RIF)`, `(USDRIF)` | Settlement grants | a PULL order can be paid in WRBTC / RIF by a swap-funded fill, or in RIF / USDRIF out of the floats |
 | `setFillRoute(USD₮0, USDRIF, 1e30)` | ≥ 1 USDRIF per USD₮0 paid | never pays above par (`FILL_MIN_RATE_WAD`, bounded to [0.9e30, 1.1e30]) |
+| `setFillRoute(USD₮0, RIF, 1e31)` | ≥ 10 RIF per USD₮0 paid | the RIF sells' loose floor (`RIF_IN_MIN_RATE_WAD`, ≥ 1e31; 0 = off); the tight bound is MoC's price |
 | `setMaxOutflowPerFill(USD₮0, 1000e6)` | $1,000 per fill | the beta per-order cap (`MAX_FILL_USDT0`, refused above 1000e6) |
 | `setOutflowLimit(USD₮0, 2000e6)` | $2,000 per hour | = the EOA's `HOURLY_USDT0` (`OUTFLOW_LIMIT_USDT0`) |
+| `setFillRoute(RIF, USDRIF, 3e16)` | ≥ 0.03 USDRIF per RIF paid | the RIF-float fill's loose floor (`RIF_FILL_MIN_RATE_WAD`, ≤ 0.1e18; 0 = off); the tight bound is `qACmin ≥ RIF paid` |
+| `setMaxOutflowPerFill(RIF, 20000e18)`, `setOutflowLimit(RIF, 40000e18)` | ≈ $1k / fill, $2k / h | `MAX_FILL_RIF`, `OUTFLOW_LIMIT_RIF` |
+| `setFillRoute(USDRIF, RIF, 10e18)` | ≥ 10 RIF per USDRIF paid | the USDRIF-float fill's loose floor (`USDRIF_FILL_MIN_RATE_WAD`, ≥ 10e18; 0 = off); the tight bound is MoC's price |
+| `setMaxOutflowPerFill(USDRIF, 1000e18)`, `setOutflowLimit(USDRIF, 2000e18)` | $1k / fill, $2k / h | `MAX_FILL_USDRIF`, `OUTFLOW_LIMIT_USDRIF` |
 
-Not sent, on purpose: no USDRIF → MoC approval (each redemption `forceApprove`s exactly
-its `qTP` to the MoC core), no `setSellRoute` / extra `setAggregator` (the RIF is withdrawn
-to the EOA, task 32 B.4 option (a), not sold; `RIF_SELL_MIN_RATE_WAD` / `RIF_SELL_MAX_IN`
-open that route if ever wanted). The operator EOA needs no approval to the solver.
+Not sent, on purpose: no `setSellRoute` / extra `setAggregator` (the RIF is never sold;
+`RIF_SELL_MIN_RATE_WAD` / `RIF_SELL_MAX_IN` open that route if ever wanted).
 
 **Fund** (separate step, or `FUND_USDT0` / `FUND_RBTC_WEI` on the same run): a USD₮0 float
 moved from the EOA (≥ one max fill, 1,000 USD₮0, else the low-float alert fires), and an
@@ -190,15 +234,27 @@ for `filler-1delta-rsk`. `wrangler.toml` is at the 128-binding cap: set it as a 
 variable / secret (the worker hands every string binding to the config), or replace a line
 that equals its code default (e.g. `REDEEM_MIN_USDRIF = "1000"`). Every other knob has a code
 default: `REDEMPTION_SUBSIDY_USD` 250, `REDEEM_MIN_FILL_USD` 5, `REDEEM_GAS_ESTIMATE`
-470000, `REDEEM_SLIPPAGE_BPS` 50. `/health` → `redemption` then shows the floats, open
-opIds, the subsidy and the redemption-backed count / volume.
+470000, `REDEEM_SLIPPAGE_BPS` 50; the new pairs: `REDEEM_SWAP_OUT` WRBTC:3000,RIF:3000
+(USDRIF → X, swap-funded), `REDEEM_RIF_FILL` 1 (USD₮0 / USDRIF → RIF from the solver's RIF
+float), `REDEEM_SWAP_GAS_ESTIMATE` 640000, `REDEEM_RIF_GAS_ESTIMATE` 560000,
+`REDEEM_RIF_SLIPPAGE_BPS` 20; the mint mirror: `REDEEM_MINT_FILL` 1 (RIF → USD₮0 / X, and
+RIF / USD₮0 → USDRIF from the USDRIF float), `REDEEM_MINT_GAS_ESTIMATE` 500000. RIF buys pay from the solver's RIF AND the EOA's (see below);
+with neither, they quote "RIF float below the ticket" and other routes take them. `/health` → `redemption` then shows the floats, open
+opIds, the subsidy and the redemption-backed and mint-backed counts / volumes.
 
-**The RIF** accumulates on the solver. `withdraw` is OWNER-only, so with the deployer as
-owner the operator's `POST /withdraw-solver-rif` returns the exact call instead of sending
-it; send it from the deployer:
-`cast send <solver> 'withdraw(address,uint256,address)' 0x2AcC95758f8b5F583470ba265EB685a8F45fC9D5 <amount> 0xcafe35944e3195d59b4a354Ea23D60a0445c083a --account deployer --legacy`.
-(Handing ownership to the operator — `transferOwnership(0xcafe…)` then `acceptOwnership()`
-from it — would let the filler do this itself, at the cost of the owner/operator split.)
+**The RIF float is shared** with the operator EOA as a LOAN (the solver's `funder`):
+redemptions deliver RIF to the solver; a RIF fill pays from the solver first and borrows the
+rest from the EOA in the same tx (`owedToFunder` records it; the EOA's spot RIF reserve target
+is never drawn); `POST /withdraw-solver-rif` (or `withdraw-solver-rif`) pays the EOA back what
+it lent with the OPERATOR's `returnToFunder` — capped at the loan, because the funder is the
+operator's own hot key (review 2026-12-01 F-1: an uncapped operator sweep to it would hand a
+stolen key the hourly budget). RIF the redemptions earned beyond the loan stays on the solver
+for RIF buys, or leaves with the OWNER's `withdraw`. Once after the deploy, if RIF buys should
+borrow the EOA's RIF: `POST /approve-solver-rif` (one max RIF approval of the solver; send it
+again for the USDRIF approval the mint-backed USDRIF buys borrow under). The USDRIF float
+works the same way: mints deliver USDRIF to the solver, a USDRIF buy pays from the solver
+first and borrows the rest from the EOA, and `withdraw-solver-rif` returns whichever loan is
+open (RIF first, then USDRIF).
 
 **Report:** `cd packages/beta-filler && REDEEM_SOLVERS=<address> EXCLUDE=<team,test wallets>
 npx tsx e2e/redemption-report.ts` (chain data only; `FORMAT=md` for the thread).

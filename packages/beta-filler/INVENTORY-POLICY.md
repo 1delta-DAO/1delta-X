@@ -18,7 +18,7 @@ The solver never needs funding. All capital decisions on this page concern the *
 ## 2. Fill strategies
 
 With `REDEEM_SOLVER` set, USDRIF → USD₮0 sells go to the **redeem** strategy first (task 32,
-`src/redeem.ts`, README "The redeem strategy"): the `UsdrifInventorySolver` pays from its own
+`src/redeem.ts`, README "The redeem strategy"): the `RootstockInventorySolver` pays from its own
 USD₮0 float and redeems the USDRIF at MoC in the same tx; anything it passes on ("not
 redemption-backed: …") continues below. Off by default.
 

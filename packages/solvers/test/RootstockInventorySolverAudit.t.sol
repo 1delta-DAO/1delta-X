@@ -6,10 +6,10 @@ import {PackedEncode} from "@coretest/shared/PackedEncode.sol";
 import {IERC20} from "forge-std/interfaces/IERC20.sol";
 
 import {Order, Item, ItemOp} from "@core/settlement/Settlement.sol";
-import {UsdrifInventorySolver} from "@solvers/inventory/UsdrifInventorySolver.sol";
+import {RootstockInventorySolver} from "@solvers/inventory/RootstockInventorySolver.sol";
 
 import {IMocQueue} from "../../modules/redeem/usdrif/src/interfaces/IMoc.sol";
-import {UsdrifInventorySolverTest} from "./UsdrifInventorySolver.t.sol";
+import {RootstockInventorySolverTest} from "./RootstockInventorySolver.t.sol";
 
 /// @dev The permissionless MoC guard entry the 2026-09-30 RIF findings rely on:
 ///      `execute()` is `external notPaused nonReentrant` with no access control,
@@ -104,14 +104,14 @@ contract AuditQueueHookToken {
     }
 }
 
-/// @title UsdrifInventorySolverAudit20260930Test
+/// @title RootstockInventorySolverAudit20260930Test
 /// @notice Regression tests for the 2026-09-30 audit findings on
-///         {UsdrifInventorySolver}: RIF-1 (and its tokenOut variants), RIF-2,
+///         {RootstockInventorySolver}: RIF-1 (and its tokenOut variants), RIF-2,
 ///         PERIPH-1.v2 and RIF-4. Each asserts the SAFE end state, and each fails
 ///         on the pre-fix source (the exploit succeeds, or — for the new operator
 ///         bound and the delta-verify path — the entry the test drives did not
 ///         exist / reverted `DeltaTooLow`).
-contract UsdrifInventorySolverAudit20260930Test is UsdrifInventorySolverTest {
+contract RootstockInventorySolverAudit20260930Test is RootstockInventorySolverTest {
     address internal attacker = makeAddr("attacker");
 
     /// @dev Queue a redemption of the solver's USDRIF and make it executable.
@@ -137,7 +137,7 @@ contract UsdrifInventorySolverAudit20260930Test is UsdrifInventorySolverTest {
 
         bytes memory data = abi.encodeCall(AuditQueueOffsetVenue.run, (address(inv), attacker));
         vm.prank(operator);
-        vm.expectRevert(UsdrifInventorySolver.QueueMovedDuringMeasurement.selector);
+        vm.expectRevert(RootstockInventorySolver.QueueMovedDuringMeasurement.selector);
         inv.sell(address(venue), RIF, USDT0, RIF_SELL_BUDGET, 0, data);
 
         assertEq(IERC20(RIF).balanceOf(attacker), 0, "no RIF left the solver");
@@ -159,7 +159,7 @@ contract UsdrifInventorySolverAudit20260930Test is UsdrifInventorySolverTest {
         bytes memory data =
             abi.encodeCall(AuditQueueOffsetVenue.divert, (USDT0, uint256(500e6), address(inv), attacker));
         vm.prank(operator);
-        vm.expectRevert(UsdrifInventorySolver.QueueMovedDuringMeasurement.selector);
+        vm.expectRevert(RootstockInventorySolver.QueueMovedDuringMeasurement.selector);
         inv.sell(address(venue), USDT0, RIF, 500e6, 0, data);
 
         assertEq(IERC20(USDT0).balanceOf(attacker), 0, "no USDT0 left for the solver's own RIF");
@@ -177,7 +177,7 @@ contract UsdrifInventorySolverAudit20260930Test is UsdrifInventorySolverTest {
         bytes memory data =
             abi.encodeCall(AuditQueueOffsetVenue.divert, (USDT0, uint256(500e6), address(inv), attacker));
         vm.prank(operator);
-        vm.expectRevert(UsdrifInventorySolver.QueueMovedDuringMeasurement.selector);
+        vm.expectRevert(RootstockInventorySolver.QueueMovedDuringMeasurement.selector);
         inv.sell(address(venue), USDT0, USDRIF, 500e6, 0, data);
 
         assertEq(IERC20(USDT0).balanceOf(attacker), 0, "no USDT0 left for the refunded escrow");
@@ -218,7 +218,7 @@ contract UsdrifInventorySolverAudit20260930Test is UsdrifInventorySolverTest {
         bytes memory sig = _sign(rug);
 
         vm.prank(operator);
-        vm.expectRevert(UsdrifInventorySolver.UnsupportedFillShape.selector);
+        vm.expectRevert(RootstockInventorySolver.UnsupportedFillShape.selector);
         inv.executeFill(rug, sig, 1, NO_BOUND);
 
         assertEq(IERC20(USDT0).balanceOf(address(inv)), INVENTORY, "inventory intact");
@@ -244,7 +244,7 @@ contract UsdrifInventorySolverAudit20260930Test is UsdrifInventorySolverTest {
         bytes memory sig = _sign(o);
 
         vm.prank(operator);
-        vm.expectRevert(UsdrifInventorySolver.QueueMovedDuringMeasurement.selector);
+        vm.expectRevert(RootstockInventorySolver.QueueMovedDuringMeasurement.selector);
         inv.executeFill(o, sig, USDRIF_IN, NO_BOUND);
     }
 
@@ -259,14 +259,14 @@ contract UsdrifInventorySolverAudit20260930Test is UsdrifInventorySolverTest {
 
         vm.prank(operator);
         vm.expectRevert(
-            abi.encodeWithSelector(UsdrifInventorySolver.SpentAboveOperatorBound.selector, USDT0_OUT, USDT0_OUT - 1)
+            abi.encodeWithSelector(RootstockInventorySolver.SpentAboveOperatorBound.selector, USDT0_OUT, USDT0_OUT - 1)
         );
         inv.executeFill(order, sig, USDRIF_IN, USDT0_OUT - 1);
 
         vm.fee(0.024 gwei);
         vm.prank(operator);
         vm.expectRevert(
-            abi.encodeWithSelector(UsdrifInventorySolver.SpentAboveOperatorBound.selector, USDT0_OUT, USDT0_OUT - 1)
+            abi.encodeWithSelector(RootstockInventorySolver.SpentAboveOperatorBound.selector, USDT0_OUT, USDT0_OUT - 1)
         );
         inv.executeFillAndRedeem(order, sig, USDRIF_IN, USDT0_OUT - 1, QAC_MIN);
 
@@ -307,11 +307,11 @@ contract UsdrifInventorySolverAudit20260930Test is UsdrifInventorySolverTest {
         to[0] = attacker;
         bytes memory data = abi.encode(USDT0, to);
 
-        vm.expectRevert(UsdrifInventorySolver.OnlyExecutor.selector);
+        vm.expectRevert(RootstockInventorySolver.OnlyExecutor.selector);
         inv.onSettlementFill(bytes32(0), 0, 0, 0, amts, amts, data);
 
         vm.prank(address(settlement.EXECUTOR()));
-        vm.expectRevert(UsdrifInventorySolver.NotArmed.selector);
+        vm.expectRevert(RootstockInventorySolver.NotArmed.selector);
         inv.onSettlementFill(bytes32(0), 0, 0, 0, amts, amts, data);
 
         assertEq(IERC20(USDT0).balanceOf(attacker), 0, "nothing paid out");

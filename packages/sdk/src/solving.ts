@@ -140,7 +140,7 @@ export function encodeSetupTokenApproval(token: Address): Hex {
   return encodeFunctionData({ abi: FLASH_SOLVER_ABI, functionName: "setupTokenApproval", args: [token] });
 }
 
-/// `UsdrifInventorySolver` — operator-gated, inventory-funded USDRIF→USDT0 filler.
+/// `RootstockInventorySolver` — operator-gated, inventory-funded USDRIF→USDT0 filler.
 /// BREAKING (audit 2026-09-30 PERIPH-1.v2 / OPS-USDRIF-MAXSPENT): both entries take
 /// the operator's `maxSpent` price bound.
 export const USDRIF_INVENTORY_SOLVER_ABI = [
@@ -175,7 +175,7 @@ export const USDRIF_INVENTORY_SOLVER_ABI = [
 ] as const;
 
 /**
- * `UsdrifInventorySolver.executeFill` / `executeFillAndRedeem` calldata. `maxSpent`
+ * `RootstockInventorySolver.executeFill` / `executeFillAndRedeem` calldata. `maxSpent`
  * is REQUIRED: the most of the output token this fill may move out of inventory —
  * quote it at the operator's real gas price and the price it evaluated. The strict
  * `fill` the solver uses carries no price floor, so this is the operator's only

@@ -116,10 +116,14 @@ export const TOKENS: Record<number, Record<string, PinnedToken>> = {
     // RIF (ERC-677, no ERC-2612 permit) — decimals() = 18, read on-chain 2026-10-12.
     RIF: { address: "0x2acc95758f8b5f583470ba265eb685a8f45fc9d5", decimals: 18 },
     // 2026-10-12, decimals() read on-chain. USDT 0xaf36… and USDC.e (Stargate) carry an
-    // ERC-2612 permit (docs/gasless-permit-relay.md); RIFPro (Money on Chain) does not.
+    // ERC-2612 permit (docs/gasless-permit-relay.md).
     USDT: { address: "0xaf368c91793cb22739386dfcbbb2f1a9e4bcbebf", decimals: 6 },
     "USDC.e": { address: "0x74c9f2b00581f1b11aa7ff05aa9f608b7389de67", decimals: 6 },
-    RIFP: { address: "0xf4d27c56595ed59b66cc7f03cff5193e4bd74a61", decimals: 18 },
+    // RIFP REMOVED 2026-11-26. 0xf4d2… is the LEGACY RIFPro: Money on Chain's current
+    // collateral token is 0x7350… (`tcToken()`), all of it held by the TokenMigrator
+    // 0xC744…084f, which swaps legacy → new at 0.6339 (`migrateToken`, the holder's whole
+    // balance). The legacy token's only pools (Oku + Sushi RIFP/RIF 0.3 %) held ~$60 between
+    // them, so every quote on it was mostly price impact. The new token has no pool at all.
   },
 };
 
@@ -223,9 +227,9 @@ export const MARKETS: Market[] = [
     base: "RIF",
     quote: "WRBTC",
   },
-  // Permit-token and RIFPro markets (2026-10-12): getPool on both factories, token0/
-  // token1/fee read back, the deepest tier each. USDT/WRBTC ~$70k, RIF/USDT ~$128k,
-  // USDC.e/USD₮0 0.01 % ~$197k, RIFP/RIF ~$90k (Uni) + Sushi.
+  // Permit-token markets (2026-10-12): getPool on both factories, token0/token1/fee read
+  // back, the deepest tier each. USDT/WRBTC ~$70k, RIF/USDT ~$128k, USDC.e/USD₮0 0.01 %
+  // ~$197k. (The RIFP/RIF market is gone: see TOKENS.)
   {
     id: "rsk-30-usdt-wrbtc",
     chainId: 30,
@@ -246,16 +250,6 @@ export const MARKETS: Market[] = [
     pools: [{ dex: "uniswap-v3", address: "0xbbb5bc594f1551a0ea0758a99cf721951f280f5a", feeBps: 100 }],
     base: "USDC.e",
     quote: "USD₮0",
-  },
-  {
-    id: "rsk-30-rifp-rif",
-    chainId: 30,
-    pools: [
-      { dex: "uniswap-v3", address: "0x42c4fa60bcfe42019264def97a75c77f319e2c46", feeBps: 3000 },
-      { dex: "sushiswap-v3", address: "0x64e6fdd9f86cc2d8c25908eda4c6f1468a4301c3", feeBps: 3000 },
-    ],
-    base: "RIFP",
-    quote: "RIF",
   },
 ];
 

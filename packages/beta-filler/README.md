@@ -339,7 +339,7 @@ ceiling.
 
 ## The redeem strategy (redemption-backed USDRIF sells, task 32 Part 1)
 
-**Off unless `REDEEM_SOLVER` is set** (the deployed `UsdrifInventorySolver`, this EOA its
+**Off unless `REDEEM_SOLVER` is set** (the deployed `RootstockInventorySolver`, this EOA its
 operator; `REDEEM_ENABLED=0` keeps it configured but off). Source: `src/redeem.ts`.
 
 A maker who sells USDRIF for USD₮0 is filled by `executeFillAndRedeem`, sent from the
@@ -377,6 +377,17 @@ fill is "redemption-backed"; the RIF arrives on the solver ~3–6 blocks later.
   `REDEEM_SOLVER` (unset = off), `REDEMPTION_SUBSIDY_USD` 250, `REDEEM_MIN_FILL_USD` 5,
   `REDEEM_GAS_ESTIMATE` 470000 (fork-measured 414–425k execution), `REDEEM_SLIPPAGE_BPS` 50
   (shared with the rebalancer).
+- **Mint mirror** (`REDEEM_MINT_FILL`, default on; `src/redeem.ts` header): RIF → USD₮0 / X
+  (`executeFillAndMint` / `executeSwapFillAndMint`: the maker's RIF minted to USDRIF in the
+  fill tx) and RIF / USD₮0 → USDRIF (`executeFillSwapAndMint`: paid from the solver's USDRIF
+  float, borrowed from the EOA as needed, minted back in the same tx). Priced like their
+  redeem twins: RIF sells never above the RIF's MoC value or the best other route; USDRIF
+  buys never above what the mint refills. The quoter (`src/quote.ts`) offers a MoC path only
+  when it matches or beats the best other route for the maker (the subsidy may cover at most
+  the gas gap); otherwise the route or inventory quotes alone. Mint fills are stamped
+  `route: "mint"`, counted under `/health` → `mintBacked`, and their ops tracked with the
+  redemptions. `REDEEM_MINT_GAS_ESTIMATE` 500000 (the swap variants use
+  `REDEEM_SWAP_GAS_ESTIMATE`).
 
 ## The route strategy (DEX aggregator path)
 

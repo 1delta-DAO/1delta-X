@@ -705,6 +705,14 @@ export class FillerDO extends DurableObject<Env> {
         this.log(`admin: withdraw-solver-rif → ${r.status}${r.reason ? ` (${r.reason})` : ""}`);
         return json(r.reason ? { ...r, reason: redact(r.reason, rpcUrls(this.env)) } : r);
       }
+      if (path === "/approve-solver-rif" && method === "POST") {
+        // The EOA's one-time RIF approval of the redeem solver (its funder): RIF fills then
+        // draw the shortfall from the EOA's RIF in the same tx (./redeem.ts `funderRif`).
+        const engine = await this.getEngine();
+        const r = await engine.approveSolverRifNow();
+        this.log(`admin: approve-solver-rif → ${r.status}${r.reason ? ` (${r.reason})` : ""}`);
+        return json(r.reason ? { ...r, reason: redact(r.reason, rpcUrls(this.env)) } : r);
+      }
       if (path === "/pools" && method === "GET") {
         // The route strategy's pool graph; `?refresh=1` re-discovers it first (~3 eth_calls).
         const engine = await this.getEngine();

@@ -119,7 +119,7 @@ fungible claim as `tokenIn`); single-tx bundled redemption + fill. See the
 plan's §3.4 / §6 / §10.
 
 An inventory-funded solver now exists at
-`packages/solvers/src/inventory/UsdrifInventorySolver.sol`: it fills a direct
+`packages/solvers/src/inventory/RootstockInventorySolver.sol`: it fills a direct
 USDRIF→USDT0 order from its own USDT0 inventory and recycles the USDRIF via
 MoC redemption itself — the one-signature alternative to the two-phase flow
 above (and the stepping stone to the plan's LP "backstop solver").

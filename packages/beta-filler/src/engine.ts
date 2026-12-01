@@ -659,10 +659,10 @@ export class Engine {
   }
 
   /**
-   * Admin (task 32 B.4, option (a)): move the RIF the redemptions delivered to the redeem
-   * SOLVER to this EOA, where the RIF band and the rail use it — never sold on a DEX. The
-   * solver's `withdraw` is OWNER-only: sent when this EOA is the owner, otherwise the exact
-   * call is returned for the owner to send. Refused while another tx is outstanding.
+   * Admin: move the RIF the redemptions delivered to the redeem SOLVER to this EOA — never
+   * sold on a DEX. With this EOA as the solver's funder: the operator's `returnToFunder` of what it lent;
+   * otherwise the owner-only `withdraw` (sent when this EOA is the owner, else the exact call
+   * is returned for the owner to send). Refused while another tx is outstanding.
    */
   async withdrawSolverRifNow(): Promise<{ status: "sent" | "dry-run" | "skipped" | "owner-only" | "failed"; reason?: string; tx?: string; amount?: string; call?: { to: string; data: string; owner: string } }> {
     const rd = this.redeem;
@@ -676,11 +676,30 @@ export class Engine {
       return { status: "owner-only", reason: `withdraw is owner-only: send it from the solver's owner ${w.owner} (${how})`, amount: w.amount.toString(), call };
     }
     if (this.cfg.dryRun) return { status: "dry-run", amount: w.amount.toString(), call };
-    const r = await estimateAndBroadcast(this.chain, this.guard, { to: w.to, data: w.data, kind: "withdraw", strategy: "rebalance", backoffKey: "rebalance:withdraw-solver-rif", info: { note: `withdraw ${w.amount} RIF from the redeem solver to the operator` } });
+    const r = await estimateAndBroadcast(this.chain, this.guard, { to: w.to, data: w.data, kind: "withdraw", strategy: "rebalance", backoffKey: "rebalance:withdraw-solver-rif", info: { note: `move ${w.amount} RIF from the redeem solver to the operator` } });
     if (r.kind !== "sent") return { status: r.kind === "failed" ? "failed" : "skipped", reason: r.reason, amount: w.amount.toString() };
     if (this.guard.pending) await this.emit({ type: "sent", pending: this.guard.pending });
     await this.saveIfDirty();
     return { status: "sent", tx: r.tx, amount: w.amount.toString() };
+  }
+
+  /**
+   * Admin: this EOA's one-time RIF approval of the redeem solver, so RIF fills may draw the
+   * shortfall from the EOA's RIF (the solver's `funder`, ./redeem.ts). Refused while another
+   * tx is outstanding; "skipped" when already granted.
+   */
+  async approveSolverRifNow(): Promise<{ status: "sent" | "dry-run" | "skipped" | "failed"; reason?: string; tx?: string }> {
+    const rd = this.redeem;
+    if (!rd) return { status: "skipped", reason: "the redeem strategy is off (REDEEM_SOLVER unset)" };
+    if (this.guard.pending) return { status: "skipped", reason: `tx ${this.guard.pending.hash} outstanding` };
+    const call = await rd.approveRifCall();
+    if (!call) return { status: "skipped", reason: "already approved" };
+    if (this.cfg.dryRun) return { status: "dry-run" };
+    const r = await estimateAndBroadcast(this.chain, this.guard, { to: call.to, data: call.data, kind: "approve", strategy: "rebalance", backoffKey: "rebalance:approve-solver-rif", info: { note: `approve the redeem solver ${rd.solver} for this EOA's RIF` } });
+    if (r.kind !== "sent") return { status: r.kind === "failed" ? "failed" : "skipped", reason: r.reason };
+    if (this.guard.pending) await this.emit({ type: "sent", pending: this.guard.pending });
+    await this.saveIfDirty();
+    return { status: "sent", tx: r.tx };
   }
 
   /** One rebalancer step (redeem USDRIF / sell RIF), at most one tx. Inventory strategy only. */

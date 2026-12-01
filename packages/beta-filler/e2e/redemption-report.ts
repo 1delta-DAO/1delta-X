@@ -10,17 +10,20 @@
  *   • Settlement `OrderFilled(orderHash, maker, solver)` — every fill of the live beta core;
  *   • each fill tx's RECEIPT — the USDRIF / USD₮0 `Transfer`s to and from the maker (the
  *     amounts: `OrderFilled` carries none), the redeem solver's `RedemptionInitiated(opId,
- *     qTP, qACmin, execFee)` when the fill redeemed in the same tx, a MoC `mintTP` enqueue;
- *   • MoC queue `TPRedeemed(tp, sender, recipient, qTP, qAC, …, operId)` with sender = a
- *     redeem solver — the RIF each op delivered, and its execution tx — and
+ *     qTP, qACmin, execFee)` when the fill redeemed in the same tx, its `MintInitiated(opId,
+ *     qTP, qACmax, execFee)` when it minted, any other MoC `mintTP` enqueue by us;
+ *   • MoC queue `TPRedeemed` / `TPMinted(tp, sender, recipient, qTP, qAC, …, operId)` with
+ *     sender = a redeem solver — the RIF each op delivered / spent, and its execution tx — and
  *     `OperationError` (a failed op: MoC refunds the USDRIF; the fill stays listed, the op
  *     is marked failed).
  * Logs come from Blockscout's `logs/getLogs` API (`LOGS=blockscout`, the default: the
  * public Rootstock node serves no eth_getLogs) or any RPC's `eth_getLogs` (`LOGS=rpc`,
  * `LOG_CHUNK` blocks per call: 100 on a free dRPC plan). Receipts come from `RPC_URL`.
  *
- * One row per USDRIF ⇄ USD₮0 fill: time, fill tx, maker, side (`sell-usdrif` = the maker
- * sold USDRIF, the redemption side; `buy-usdrif` = the MINT side, totalled separately),
+ * One row per fill that moves USDRIF, or RIF through MoC in the same tx: time, fill tx, maker,
+ * side (`sell-usdrif` = the maker sold USDRIF, the redemption side; `buy-usdrif` = the MINT
+ * side; `buy-rif` / `sell-rif` = a RIF buy / sell the redeem solver redeemed / minted for;
+ * the last three totalled separately),
  * USDRIF, USD₮0, route (src/fillRoute.ts — the SAME rule the filler stamps on its own fills
  * log: `redemption` / `mint` / `dex` / `spot` / `inventory-eoa` / `external`), MoC opId, op
  * status, execution tx, RIF received, counted (yes / why not).
@@ -34,14 +37,14 @@
  *
  * Env: RPC_URL (default https://public-node.rsk.co), LOGS (blockscout|rpc), BLOCKSCOUT_API,
  * LOG_CHUNK (2000), FROM_BLOCK (9,300,000: before the 2026-10-09 deploy), TO_BLOCK (latest),
- * SETTLEMENT, REDEEM_SOLVERS (comma; the UsdrifInventorySolver(s): none deployed yet),
+ * SETTLEMENT, REDEEM_SOLVERS (comma; the RootstockInventorySolver(s): none deployed yet),
  * ROUTE_SOLVERS (default: AggregatorFillSolver v1, v2, v3), OPERATOR, EXCLUDE, COUNT_FROM,
  * SPOT_MAX_USD (100: the filler's SPOT_MAX_TICKET_USD), FORMAT (csv|md|json), OUT.
  */
 import { writeFileSync } from "node:fs";
 import { createPublicClient, getAddress, http, type Address, type Hex, type Log } from "viem";
 
-import { fillRows, opOutcomes, renderReport, T_OPERATION_ERROR, T_ORDER_FILLED, T_TP_REDEEMED, type ChainLog, type ReportContext, type ReportRow } from "../src/redemptionReport";
+import { fillRows, opOutcomes, renderReport, T_OPERATION_ERROR, T_ORDER_FILLED, T_TP_MINTED, T_TP_REDEEMED, type ChainLog, type ReportContext, type ReportRow } from "../src/redemptionReport";
 
 const env = process.env;
 const RPC = env.RPC_URL ?? "https://public-node.rsk.co";
@@ -70,6 +73,7 @@ const FORMAT = (env.FORMAT ?? "csv") as "csv" | "md" | "json";
 const ctx: ReportContext = {
   usdrif: lc("0x3A15461d8aE0F0Fb5Fa2629e9DA7D66A794a6e37"),
   usdt0: lc("0x779Ded0c9e1022225f8E0630b35a9b54bE713736"),
+  rif: lc("0x2AcC95758f8b5F583470ba265EB685a8F45fC9D5"),
   mocQueue: MOC_QUEUE,
   operator: OPERATOR,
   redeemSolvers: REDEEM_SOLVERS,
@@ -144,7 +148,10 @@ const topicAddr = (a: string) => `0x${lc(a).slice(2).padStart(64, "0")}`;
 async function main(): Promise<void> {
   const fills = await getLogs(SETTLEMENT, [T_ORDER_FILLED], FROM_BLOCK, TO_BLOCK);
   const tp: RawLog[] = [];
-  for (const s of REDEEM_SOLVERS) tp.push(...(await getLogs(MOC_QUEUE, [T_TP_REDEEMED, undefined, topicAddr(s)], FROM_BLOCK, TO_BLOCK)));
+  for (const s of REDEEM_SOLVERS) {
+    tp.push(...(await getLogs(MOC_QUEUE, [T_TP_REDEEMED, undefined, topicAddr(s)], FROM_BLOCK, TO_BLOCK)));
+    tp.push(...(await getLogs(MOC_QUEUE, [T_TP_MINTED, undefined, topicAddr(s)], FROM_BLOCK, TO_BLOCK)));
+  }
   const errs = REDEEM_SOLVERS.length ? await getLogs(MOC_QUEUE, [T_OPERATION_ERROR], FROM_BLOCK, TO_BLOCK) : [];
   const ops = opOutcomes(tp, errs, REDEEM_SOLVERS);
 

@@ -527,8 +527,8 @@ export class Quoter {
       // The REDEEM strategy (task 32): a USDRIF → USD₮0 ticket the solver fills as a PULL
       // order with a same-tx MoC redemption. Not for a permit-funded maker (the solver's
       // `fill` cannot run the permit) nor a DIRECT-only request (it would name another solver).
-      redeem && req.delivery !== "direct" && req.funding !== "permit" && !req.nativeOut && eq(req.tokenIn, this.cfg.tokens.usdrif) && eq(req.tokenOut, this.cfg.tokens.usdt0)
-        ? redeem.quote(req.amountIn, gasPrice).catch((e: unknown) => ({ ok: false as const, reason: `redeem: ${(e as Error).message?.split("\n")[0] ?? e}` }))
+      redeem && req.delivery !== "direct" && req.funding !== "permit" && !req.nativeOut && redeem.quotes(req.tokenIn, req.tokenOut)
+        ? redeem.quote(req.amountIn, gasPrice, req.tokenIn, req.tokenOut).catch((e: unknown) => ({ ok: false as const, reason: `redeem: ${(e as Error).message?.split("\n")[0] ?? e}` }))
         : undefined,
     ]);
     for (const r of [rr, ri, rp, rd]) {

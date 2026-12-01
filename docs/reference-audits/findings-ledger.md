@@ -954,7 +954,7 @@ the bytes that follow"). `bytes.concat(hex"03")` reports three legs while holdin
 none. The unchecked reader is now named `countUnchecked`, `validateFixed` /
 `validateLegsIn` / `validateLegsOut` mirror the calldata validator, and **seven**
 call sites across five files were repointed — `BaseFlashSolver` (×2),
-`UsdrifInventorySolver`, `AggregatorFillSolver`, and both ERC-7683 adapters (×2
+`RootstockInventorySolver`, `AggregatorFillSolver`, and both ERC-7683 adapters (×2
 each), the last two of which the lead had not identified.
 
 `Batch._stepPresend` was deliberately left as a comment change rather than a code
@@ -1353,7 +1353,7 @@ is bounded both ways, and every core rounding step leans maker-ward.
   wallet verified for the funnel. Permit3 is no longer a built-in signature consumer
   (explicit owner opt-in only), and the factory refuses a zero owner, which accepted
   `bytes(65)`. Pinned by `test_1271_permit3IsNotABuiltInConsumer`, `test_factory_refusesZeroOwner`.
-- **`UsdrifInventorySolver.sell` let one operator empty the inventory** (tokens,
+- **`RootstockInventorySolver.sell` let one operator empty the inventory** (tokens,
   `minOut` and calldata all operator-chosen). Now owner-configured sell routes with
   a minimum rate and per-call budget, aggregator refusals, two-step ownership.
   Pinned by `test_sell_drainPoC_reverts`, `test_sell_junkTokenOut_reverts`,
@@ -1422,7 +1422,7 @@ share round-trip property is not yet expressible in core (no share-venue mock).
   reverted, so the finding did not reach them; their dispatch now decodes it that way
   too (`test_opWordAbove255_reverts`), making the rejection a property of dispatch.
 
-- **`UsdrifInventorySolver`'s per-call caps bounded nothing against a looping
+- **`RootstockInventorySolver`'s per-call caps bounded nothing against a looping
   operator** (external report, 2026-09-28). The `sell` drain it described was
   already closed by the sell routes above; its "separate weakness" was not: the fill
   path measured only outflow, so a self-signed order paying the cap for a junk token
@@ -1634,7 +1634,7 @@ cost 0 Settlement bytes.
   test_audit_PRICE_1_v1_fillTotal_does_not_size_the_route,
   test_audit_PRICE_1_v1_fullfill_order_gets_a_real_bid,
   test_audit_PRICE_1_v1_proportional_sell_returns_null_or_resolves_never_throws).
-- **`UsdrifInventorySolver` measured windows open to its own MoC deliveries
+- **`RootstockInventorySolver` measured windows open to its own MoC deliveries
   (RIF-1, RIF-2).** `guard.execute()` is permissionless, so queue deliveries and
   failed-op refunds landing inside `sell()` or a fill offset the measured spend: a
   stolen operator key was not bounded the way SECURITY.md M-8 says. Venue calls and

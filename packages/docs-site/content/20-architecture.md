@@ -199,7 +199,7 @@ The repository ships fillers that hold no funds between fills:
 - `BaseFlashSolver` — the shared flash → fill → swap → repay machinery, with one leverage solver per flash provider (Balancer v2, Aave v3, Morpho Blue, Euler EVK, Morpho Midnight), plus multi-input and multi-output variants for basket orders.
 - `AggregatorFillSolver` — fills from DEX-aggregator liquidity, with an explicit surplus policy.
 - `MatchRaceGuard` / `GuardedMatchSolver` — the cheap-loss guard for contested `matchSettle` races; see [Optimization](/optimization/#filler-side-losing-cheaply).
-- `UsdrifInventorySolver` — the inventory-holding case, for fills whose recycle leg cannot complete inside the fill transaction.
+- `RootstockInventorySolver` — the inventory-holding case, for fills whose recycle leg cannot complete inside the fill transaction.
 
 ## Off-chain stack
 

@@ -2,7 +2,7 @@
 
 - **Status:** open (2026-11-25)
 - **Layer:** contracts (deploy of an existing solver, no new Solidity planned) + filler + app + reporting
-- **Package:** `packages/solvers` (`src/inventory/UsdrifInventorySolver.sol`), `packages/beta-filler`, `packages/filler-worker`, `packages/app`, `packages/orderbook-worker`
+- **Package:** `packages/solvers` (`src/inventory/RootstockInventorySolver.sol`), `packages/beta-filler`, `packages/filler-worker`, `packages/app`, `packages/orderbook-worker`
 - **Severity:** high (part 1); medium–low for the rest, per item
 - **Opened:** 2026-11-25
 - **Source:** grant thread t/929 (#1, #21, #25, #43); `docs/account-onboarding.md` (route 3);
@@ -33,7 +33,7 @@ The live filler never redeems on its own:
 - Small USDRIF tickets may go through a SPOT reserve or a DEX route, and those are not
   redemption-backed either.
 
-`UsdrifInventorySolver.executeFillAndRedeem` already fuses the two: it fills from its own
+`RootstockInventorySolver.executeFillAndRedeem` already fuses the two: it fills from its own
 USDT0 and passes the whole USDRIF it receives to `redeemTP` in the same transaction, with
 the exec fee paid from its RBTC float. It has fork tests and an audit suite, but it was
 **never deployed**, and the filler has no strategy that calls it.
@@ -51,14 +51,14 @@ the exec fee paid from its RBTC float. It has fork tests and an audit suite, but
    signs it today (market + limit) through `executeFillAndRedeem`. Assert: maker paid ≥ floor,
    `RedemptionInitiated` emitted in the same tx, the solver's USDRIF balance is 0 afterwards,
    and the queued op executes and delivers RIF to the solver.
-   _Done: `packages/solvers/test/UsdrifInventorySolverLive.fork.t.sol`, block 9,443,000, 7 tests (market, mid-decay, partial limit, direct, $1k cap, maxSpent bound, owner-only RIF withdraw)._
-3. [x] Re-run `UsdrifInventorySolverAudit.t.sol` and fix anything that drifted
+   _Done: `packages/solvers/test/RootstockInventorySolverLive.fork.t.sol`, block 9,443,000, 7 tests (market, mid-decay, partial limit, direct, $1k cap, maxSpent bound, owner-only RIF withdraw)._
+3. [x] Re-run `RootstockInventorySolverAudit.t.sol` and fix anything that drifted
    (MoC exec fee = `(execCost + 255,000) × basefee`; whole `msg.value` consumed; no refund
    when an op fails; execution floor 3 blocks; see memory `moc-usdrif-onchain-facts`).
-   _Done: 65/65 (`UsdrifInventorySolver.t.sol` + `…Audit.t.sol`), nothing drifted; the exec-fee formula and the consumed `msg.value` are asserted on the live fork._
+   _Done: 65/65 (`RootstockInventorySolver.t.sol` + `…Audit.t.sol`), nothing drifted; the exec-fee formula and the consumed `msg.value` are asserted on the live fork._
 4. [ ] Deploy and verify on Rootstock (Blockscout, or the Sourcify workaround from the
    2026-10-09 deploy). Owner = the deployer; operator = `0xcafe…083a`.
-   _Script ready (`DeployUsdrifInventorySolver.s.sol`, dry-run simulated against mainnet 2026-11-25: 5.01M gas ≈ 0.000131 RBTC); NOT deployed._
+   _Script ready (`DeployRootstockInventorySolver.s.sol`, dry-run simulated against mainnet 2026-11-25: 5.01M gas ≈ 0.000131 RBTC); NOT deployed._
 5. [ ] Configure; every limit fails closed until it is set:
    - `setFillRoute(USDT0, USDRIF, minRateWad)`, the floor on USDRIF received per USDT0 paid;
    - `setOutflowLimit(USDT0, …)` and `setMaxOutflowPerFill(USDT0, …)`, at most the $1k beta
@@ -66,12 +66,12 @@ the exec fee paid from its RBTC float. It has fork tests and an audit suite, but
    - `setupTokenApproval(USDT0)` (Settlement pull) and USDRIF → MoC core;
    - `setAggregator(SwapRouter02)` + `setSellRoute(RIF, USDT0, …)`, only if the solver's
      RIF is sold from the contract (see B.4).
-   _Script ready: `UsdrifSolverSetup.configure` in `packages/solvers/script/DeployUsdrifInventorySolver.s.sol` (`setupTokenApproval(USDT0)` is done by the constructor; no MoC approval is needed — each redemption `forceApprove`s its `qTP`; no sell route: option (a))._
+   _Script ready: `RootstockSolverSetup.configure` in `packages/solvers/script/DeployRootstockInventorySolver.s.sol` (`setupTokenApproval(USDT0)` is done by the constructor; no MoC approval is needed — each redemption `forceApprove`s its `qTP`; no sell route: option (a))._
 6. [ ] Fund it: a USDT0 float moved from the EOA, and an RBTC float for exec fees
    (≈ 0.0000089 RBTC per op at today's basefee, so a few hundred ops' worth is dust).
    _Script ready: `FUND_USDT0` / `FUND_RBTC_WEI` on the deploy script (default 0)._
 7. [ ] Add the address and config to `docs/deployment-rootstock-beta.md`.
-   _Runbook section added ("UsdrifInventorySolver — NOT YET DEPLOYED (script ready)"); the address follows the deploy._
+   _Runbook section added ("RootstockInventorySolver — NOT YET DEPLOYED (script ready)"); the address follows the deploy._
 
 ### B. Filler (`packages/beta-filler`, `packages/filler-worker`)
 

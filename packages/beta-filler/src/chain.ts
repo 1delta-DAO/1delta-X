@@ -68,10 +68,104 @@ export const MOC_QUEUE_ABI = [
 ] as const;
 
 /**
- * `UsdrifInventorySolver` (packages/solvers/src/inventory, task 32 Part 1): the redeem
- * strategy's fill, its reads, and the `RedemptionInitiated` event that carries the MoC opId.
+ * `RootstockInventorySolver` (packages/solvers/src/inventory, task 32 Part 1): the redeem
+ * strategy's fills, its reads, and the `RedemptionInitiated` / `MintInitiated` events that carry the MoC opId.
  */
-export const USDRIF_SOLVER_ABI = [
+/** `RootstockInventorySolver.SwapLeg`. */
+const swapLegComponents = [
+  { name: "venue", type: "address" },
+  { name: "tokenIn", type: "address" },
+  { name: "amountIn", type: "uint256" },
+  { name: "data", type: "bytes" },
+] as const;
+
+export const INVENTORY_SOLVER_ABI = [
+  {
+    type: "function",
+    name: "executeSwapFillAndRedeem",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "order", type: "tuple", components: orderComponents },
+      { name: "sig", type: "bytes" },
+      { name: "fillAmountIn", type: "uint256" },
+      { name: "maxSpent", type: "uint256" },
+      { name: "qACmin", type: "uint256" },
+      { name: "swap", type: "tuple", components: swapLegComponents },
+    ],
+    outputs: [
+      { name: "paid", type: "uint256[]" },
+      { name: "opId", type: "uint256" },
+    ],
+  },
+  {
+    type: "function",
+    name: "executeFillSwapAndRedeem",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "order", type: "tuple", components: orderComponents },
+      { name: "sig", type: "bytes" },
+      { name: "fillAmountIn", type: "uint256" },
+      { name: "maxSpent", type: "uint256" },
+      { name: "qACmin", type: "uint256" },
+      { name: "fromFunder", type: "uint256" },
+      { name: "swap", type: "tuple", components: swapLegComponents },
+    ],
+    outputs: [
+      { name: "paid", type: "uint256[]" },
+      { name: "opId", type: "uint256" },
+    ],
+  },
+  {
+    type: "function",
+    name: "executeFillSwapAndMint",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "order", type: "tuple", components: orderComponents },
+      { name: "sig", type: "bytes" },
+      { name: "fillAmountIn", type: "uint256" },
+      { name: "maxSpent", type: "uint256" },
+      { name: "qTP", type: "uint256" },
+      { name: "fromFunder", type: "uint256" },
+      { name: "swap", type: "tuple", components: swapLegComponents },
+    ],
+    outputs: [
+      { name: "paid", type: "uint256[]" },
+      { name: "opId", type: "uint256" },
+    ],
+  },
+  {
+    type: "function",
+    name: "executeSwapFillAndMint",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "order", type: "tuple", components: orderComponents },
+      { name: "sig", type: "bytes" },
+      { name: "fillAmountIn", type: "uint256" },
+      { name: "maxSpent", type: "uint256" },
+      { name: "qTP", type: "uint256" },
+      { name: "swap", type: "tuple", components: swapLegComponents },
+    ],
+    outputs: [
+      { name: "paid", type: "uint256[]" },
+      { name: "opId", type: "uint256" },
+    ],
+  },
+  {
+    type: "function",
+    name: "executeFillAndMint",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "order", type: "tuple", components: orderComponents },
+      { name: "sig", type: "bytes" },
+      { name: "fillAmountIn", type: "uint256" },
+      { name: "maxSpent", type: "uint256" },
+      { name: "qTP", type: "uint256" },
+    ],
+    outputs: [
+      { name: "paid", type: "uint256[]" },
+      { name: "opId", type: "uint256" },
+    ],
+  },
   {
     type: "function",
     name: "executeFillAndRedeem",
@@ -99,7 +193,19 @@ export const USDRIF_SOLVER_ABI = [
     ],
     outputs: [],
   },
+  {
+    type: "function",
+    name: "returnToFunder",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "token", type: "address" },
+      { name: "amount", type: "uint256" },
+    ],
+    outputs: [],
+  },
   { type: "function", name: "owner", stateMutability: "view", inputs: [], outputs: [{ type: "address" }] },
+  { type: "function", name: "funder", stateMutability: "view", inputs: [], outputs: [{ type: "address" }] },
+  { type: "function", name: "owedToFunder", stateMutability: "view", inputs: [{ type: "address" }, { type: "address" }], outputs: [{ type: "uint256" }] },
   { type: "function", name: "operators", stateMutability: "view", inputs: [{ type: "address" }], outputs: [{ type: "bool" }] },
   { type: "function", name: "maxOutflowPerFill", stateMutability: "view", inputs: [{ type: "address" }], outputs: [{ type: "uint256" }] },
   { type: "function", name: "fillMinRate", stateMutability: "view", inputs: [{ type: "address" }, { type: "address" }], outputs: [{ type: "uint256" }] },
@@ -121,6 +227,16 @@ export const USDRIF_SOLVER_ABI = [
       { name: "opId", type: "uint256", indexed: true },
       { name: "qTP", type: "uint256", indexed: false },
       { name: "qACmin", type: "uint256", indexed: false },
+      { name: "execFee", type: "uint256", indexed: false },
+    ],
+  },
+  {
+    type: "event",
+    name: "MintInitiated",
+    inputs: [
+      { name: "opId", type: "uint256", indexed: true },
+      { name: "qTP", type: "uint256", indexed: false },
+      { name: "qACmax", type: "uint256", indexed: false },
       { name: "execFee", type: "uint256", indexed: false },
     ],
   },
@@ -181,8 +297,29 @@ export const QUOTER_V2_ABI = [
   },
 ] as const;
 
-/** SwapRouter02: `ExactInputSingleParams` has no deadline. */
+/** SwapRouter02: `ExactInputSingleParams` / `ExactOutputSingleParams` have no deadline. */
 export const SWAP_ROUTER02_ABI = [
+  {
+    type: "function",
+    name: "exactOutputSingle",
+    stateMutability: "payable",
+    inputs: [
+      {
+        name: "params",
+        type: "tuple",
+        components: [
+          { name: "tokenIn", type: "address" },
+          { name: "tokenOut", type: "address" },
+          { name: "fee", type: "uint24" },
+          { name: "recipient", type: "address" },
+          { name: "amountOut", type: "uint256" },
+          { name: "amountInMaximum", type: "uint256" },
+          { name: "sqrtPriceLimitX96", type: "uint160" },
+        ],
+      },
+    ],
+    outputs: [{ name: "amountIn", type: "uint256" }],
+  },
   {
     type: "function",
     name: "exactInputSingle",
@@ -256,6 +393,11 @@ export function connect(cfg: Config, opts: ConnectOptions = {}): Chain {
 
 export async function balanceOf(c: Chain, token: Address, who: Address = c.me): Promise<bigint> {
   return c.pub.readContract({ address: token, abi: erc20Abi, functionName: "balanceOf", args: [who] });
+}
+
+/** `token.allowance(owner, spender)` for any owner. */
+export async function allowanceFrom(c: Chain, token: Address, owner: Address, spender: Address): Promise<bigint> {
+  return c.pub.readContract({ address: token, abi: erc20Abi, functionName: "allowance", args: [owner, spender] });
 }
 
 /** `token.allowance(me, spender)`. */
@@ -497,6 +639,15 @@ export async function mocRedeemBlocker(c: Chain, cfg: Config, rif: bigint): Prom
   return undefined;
 }
 
+/** Why MoC cannot take a `mintTP` now (paused / liquidated), or `undefined`. */
+export async function mocMintBlocker(c: Chain, cfg: Config): Promise<string | undefined> {
+  const read = (functionName: "paused" | "liquidated") => c.pub.readContract({ address: cfg.moc.core, abi: MOC_CORE_ABI, functionName });
+  const [paused, liquidated] = (await Promise.all([read("paused"), read("liquidated")])) as [boolean, boolean];
+  if (paused) return "MoC is paused";
+  if (liquidated) return "MoC is liquidated";
+  return undefined;
+}
+
 /** USDRIF out of the 0.05 % USDRIF/USDT0 pool for `amountIn` USDT0 (the RIF rail's refill leg), quoted live. */
 export async function quoteUsdt0ToUsdrif(c: Chain, cfg: Config, amountIn: bigint): Promise<bigint> {
   if (amountIn === 0n) return 0n;
@@ -549,6 +700,18 @@ export async function quoteUsdt0ForUsdrif(c: Chain, cfg: Config, amountOut: bigi
     abi: QUOTER_V2_ABI,
     functionName: "quoteExactOutputSingle",
     args: [{ tokenIn: cfg.tokens.usdt0, tokenOut: cfg.tokens.usdrif, amount: amountOut, fee: cfg.uniswap.usdrifUsdt0Fee, sqrtPriceLimitX96: 0n }],
+  });
+  return result[0];
+}
+
+/** Exact-output quote on ONE pool (`fee` tier, the default venue's QuoterV2): the `tokenIn` needed for `amountOut`. */
+export async function quoteSingleOut(c: Chain, cfg: Config, tokenIn: Address, tokenOut: Address, fee: number, amountOut: bigint): Promise<bigint> {
+  if (amountOut === 0n) return 0n;
+  const { result } = await c.pub.simulateContract({
+    address: cfg.uniswap.quoter,
+    abi: QUOTER_V2_ABI,
+    functionName: "quoteExactOutputSingle",
+    args: [{ tokenIn, tokenOut, amount: amountOut, fee, sqrtPriceLimitX96: 0n }],
   });
   return result[0];
 }

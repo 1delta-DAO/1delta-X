@@ -19,7 +19,7 @@ patched: see "Fee-on-transfer" under `aggregator/` below.)
 Most of these contracts are permissionless fillers: anyone may run one to fill
 an order. The flash solvers hold no funds between fills (their safety rests on
 exhaustive sweeps; `AggregatorFillSolver` instead uses delta-scoped per-fill
-amounts, a sandboxed route and MANDATORY operator gating, `UsdrifInventorySolver` operator gating and owner
+amounts, a sandboxed route and MANDATORY operator gating, `RootstockInventorySolver` operator gating and owner
 budgets — see SECURITY.md, "Any contract that fills on its own behalf") — each fill sources its collateral
 inventory from a flash-loan provider, routes it through Settlement to satisfy
 the order, swaps the borrow proceeds back to the collateral asset, and repays
@@ -603,7 +603,7 @@ entrypoint is owner/operator-gated.
     `*Typed` `CallbackMode` (`ISettlementCallback` carries the resolved numbers)
     or `SettlementLens.previewFillInFlight`.
 - **`inventory/`** — inventory-funded (non-flash) fillers:
-  - `UsdrifInventorySolver.sol` — **USDRIF→USDT0 exits on Rootstock**. Fills a
+  - `RootstockInventorySolver.sol` — **USDRIF→USDT0 exits on Rootstock**. Fills a
     maker's direct USDRIF→USDT0 order from its own USDT0 inventory and, in the
     same tx, escrows the USDRIF into MoC's native redemption (`redeemTP` to
     itself — allowed for a principal, unlike a user-side wrapper). The queue
@@ -621,7 +621,8 @@ entrypoint is owner/operator-gated.
     three default to zero and fail closed.
     Fills take an OPERATOR price bound, `maxSpent` (`executeFill(order, sig,
     amount, maxSpent)`, `executeFillAndRedeem(order, sig, amount, maxSpent,
-    qACmin)`; `type(uint256).max` = none) on top of the owner's rate — the strict
+    qACmin)`, `executeFillAndMint(order, sig, amount, maxSpent, qTP)` and the swap /
+    float variants of both; `type(uint256).max` = none) on top of the owner's rate — the strict
     `fill` has no price floor, and a maker who controls the pricing (priority bump,
     price module, descending curve) could otherwise move the price to the owner's
     floor between quote and inclusion. Fills refuse item-bearing orders (a maker
