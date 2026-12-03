@@ -258,6 +258,9 @@ function WalletGlyph() {
 }
 
 /** Pay-amount presets, as fractions of the spendable balance (percent). */
+/** An allowance this large is a max approval (2^256 − 1, or a token that decrements it): shown as "unlimited", not 78 digits. */
+const UNLIMITED_ALLOWANCE = 2n ** 128n;
+
 const QUICK_PCTS = [25, 50] as const;
 
 /** Slippage step of the −/+ buttons, bps. */
@@ -1128,7 +1131,13 @@ export function OrderForm(props: OrderFormProps) {
                       i
                     </span>
                     {allowance.current !== undefined && allowance.current > 0 && (
-                      <> · {t("{amount} {token} approved", { amount: fmtAmt(allowance.current), token: payToken })}</>
+                      <>
+                        {" "}
+                        ·{" "}
+                        {allowance.current >= UNLIMITED_ALLOWANCE
+                          ? t("unlimited {token} approved", { token: payToken })
+                          : t("{amount} {token} approved", { amount: fmtAmt(allowance.current), token: payToken })}
+                      </>
                     )}
                     {allowance.leftover && (
                       <>

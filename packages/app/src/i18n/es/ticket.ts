@@ -189,6 +189,7 @@ export const ticket: Record<string, string> = {
   "One transaction: approve Settlement for exactly this order's {token}. An approval already at or above it (left by an earlier order) covers it: no new transaction. Settlement can only spend it through an order you signed; it stays until fills use it or you revoke it. (Makers in Permit3 strict mode approve Permit3 and grant Settlement instead: two transactions, the grant lapsing shortly after the order.)":
     "Una transacción: aprueba a Settlement por exactamente los {token} de esta orden. Una aprobación ya igual o mayor (dejada por una orden anterior) la cubre: sin transacción nueva. Settlement solo puede gastarla mediante una orden que tú firmaste; se mantiene hasta que las ejecuciones la usen o la revoques. (Los makers en modo estricto de Permit3 aprueban a Permit3 y autorizan a Settlement: dos transacciones, y la autorización caduca poco después de la orden.)",
   "{amount} {token} approved": "{amount} {token} aprobados",
+  "unlimited {token} approved": "{token} aprobado sin límite",
   revoke: "revocar",
   "this token has no supported EIP-2612 permit": "este token no tiene un permit EIP-2612 compatible",
   "the token's permit domain is not the one this app was built for. Use approvals instead":
