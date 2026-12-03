@@ -99,7 +99,7 @@ export interface AdminToken {
  * from the markets 2026-11-26) still sits in v3's retained spread.
  */
 const RETIRED_TOKENS: Record<number, AdminToken[]> = {
-  30: [{ symbol: "RIFP (legacy)", address: "0xF4d27C56595eD59B66cC7f03CFF5193E4Bd74a61", decimals: 18 }],
+  30: [{ symbol: "RIFP (legacy)", address: "0xf4d27c56595ed59b66cc7f03cff5193e4bd74a61", decimals: 18 }],
 };
 
 /** The native coin first, then every pinned token of the chain, then the retired ones. */
@@ -135,10 +135,11 @@ const same = (a: string | undefined, b: string | undefined) => !!a && !!b && a.t
 
 /** One contract's roles for `who` and its balances (and, for the redeem solver, the funder's loans). */
 export async function readSolver(reader: AdminReader, contract: SolverContract, tokens: AdminToken[], who: Address): Promise<SolverView> {
+  // One token that cannot be read (a bad address, a token that reverts) shows as 0, not a dead page.
   const balanceOf = (t: AdminToken) =>
     t.address === zeroAddress
       ? reader.getBalance({ address: contract.address })
-      : (reader.readContract({ address: t.address, abi: erc20Abi, functionName: "balanceOf", args: [contract.address] }) as Promise<bigint>);
+      : (reader.readContract({ address: t.address, abi: erc20Abi, functionName: "balanceOf", args: [contract.address] }) as Promise<bigint>).catch(() => 0n);
   if (contract.kind === "aggregator") {
     const [operator, balances] = await Promise.all([
       reader.readContract({ address: contract.address, abi: AGGREGATOR_ADMIN_ABI, functionName: "isOperator", args: [who] }) as Promise<boolean>,

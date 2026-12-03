@@ -1,4 +1,4 @@
-import { decodeFunctionData, getAddress, zeroAddress, type Address } from "viem";
+import { decodeFunctionData, getAddress, isAddress, zeroAddress, type Address } from "viem";
 import { describe, expect, it } from "vitest";
 
 import {
@@ -84,5 +84,14 @@ describe("the operator page (#solver): roles come from the contracts", () => {
     expect(decodeFunctionData({ abi: AGGREGATOR_ADMIN_ABI, data: s.data })).toMatchObject({ functionName: "sweepAll", args: [[getAddress(tok("RIF"))], getAddress(OPERATOR), 1n] });
     expect(decodeFunctionData({ abi: INVENTORY_ADMIN_ABI, data: withdrawCall(INV!.address, zeroAddress, 7n, OWNER).data })).toMatchObject({ functionName: "withdraw", args: [zeroAddress, 7n, getAddress(OWNER)] });
     expect(decodeFunctionData({ abi: INVENTORY_ADMIN_ABI, data: returnToFunderCall(INV!.address, tok("RIF"), 3n).data })).toMatchObject({ functionName: "returnToFunder", args: [getAddress(tok("RIF")), 3n] });
+  });
+
+  it("every token address is valid for viem (a bad checksum killed the page, 2026-12-03), and an unreadable token reads as 0", async () => {
+    for (const t of TOKENS) expect(isAddress(t.address), t.symbol).toBe(true);
+    const r = reader();
+    const broken: AdminReader = { ...r, readContract: async (a) => (a.functionName === "balanceOf" && a.address.toLowerCase() === tok("RIF").toLowerCase() ? Promise.reject(new Error("boom")) : r.readContract(a)) };
+    const v = await readSolver(broken, AGG!, TOKENS, OPERATOR);
+    expect(v.operator).toBe(true);
+    expect(v.rows.find((x) => x.token.symbol === "RIF")!.balance).toBe(0n);
   });
 });
