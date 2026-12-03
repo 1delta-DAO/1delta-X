@@ -119,6 +119,8 @@ describe("marketFigures — the quote is THE price", () => {
     expect(sourceName("oku")).toBe("Uniswap"); // Oku runs a Uniswap v3 deployment; it is the indexer, not the venue
     expect(sourceName(null)).toBe("our filler");
     expect(sourceName("?")).toBe("our filler");
+    expect(sourceName("redemption")).toBe("Money on Chain redemption"); // the redeem solver's quotes (task 32)
+    expect(sourceName("mint")).toBe("Money on Chain mint");
   });
 });
 

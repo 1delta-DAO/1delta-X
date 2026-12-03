@@ -139,6 +139,12 @@ export const ticket: Record<string, string> = {
   "signing into Settlement {address} on {chain}": "firmas hacia Settlement {address} en {chain}",
   "our filler": "nuestro filler",
   inventory: "inventario",
+  "Money on Chain redemption": "redención en Money on Chain",
+  "Money on Chain mint": "emisión en Money on Chain",
+  "Redemption-backed: the 1delta redeem solver pays you and redeems USDRIF at Money on Chain in the same transaction":
+    "Respaldada por redención: el solver de redención de 1delta te paga y redime USDRIF en Money on Chain en la misma transacción",
+  "Mint-backed: the 1delta redeem solver pays you and mints USDRIF at Money on Chain in the same transaction":
+    "Respaldada por emisión: el solver de redención de 1delta te paga y emite USDRIF en Money on Chain en la misma transacción",
   "Filled from the 1delta filler's RIF inventory, priced at the Money on Chain redemption rate (USD₮0 → USDRIF → RIF)":
     "Ejecutada desde el inventario de RIF del filler de 1delta, al precio de la tasa de redención de Money on Chain (USD₮0 → USDRIF → RIF)",
   "Filled by the 1delta solver via {source}": "Ejecutada por el solver de 1delta vía {source}",

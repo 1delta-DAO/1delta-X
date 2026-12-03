@@ -154,6 +154,8 @@ const FILLERS: Record<number, Record<string, string>> = {
     "0xcafe35944e3195d59b4a354ea23d60a0445c083a": msg("1delta inventory"),
     "0x5987a4afe1b680dac657506b69c56b06ffe86cd1": "1delta solver v3",
     "0x48dbdc43507767bd51ec0af2cb9bfa5e35b332f1": "1delta solver v2",
+    // RootstockInventorySolver (task 32): its fills carry a Money on Chain redeem or mint.
+    "0x8ebfd8ee6736b5797d77b1b5b22ebe7b668e2743": msg("1delta redeem solver (Money on Chain)"),
   },
 };
 

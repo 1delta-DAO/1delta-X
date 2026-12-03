@@ -43,6 +43,7 @@ export const dashboard: Record<string, string> = {
 
   // lib/dashboard.ts
   "1delta inventory": "inventario de 1delta",
+  "1delta redeem solver (Money on Chain)": "solver de redención de 1delta (Money on Chain)",
   "unknown": "desconocido",
 
   // hooks/useAllFills.ts
