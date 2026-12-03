@@ -603,6 +603,21 @@ export interface RedeemConfig {
    * gas; the swap variants use REDEEM_SWAP_GAS_ESTIMATE (537–580k measured).
    */
   mintGasEstimate: bigint;
+  /**
+   * RIF-TARGET MODE (`REDEEM_RIF_TARGET`, RIF; default 0 = off): the solver's RIF float is
+   * the standing inventory and the USDRIF sells only BUILD it. A fill that turns USD₮0 into
+   * RIF (USDRIF → USD₮0 / X) is sized to the room left under the target and refused at it,
+   * so no RIF piles up that would have to be sold; the float-neutral fills (→ RIF, the
+   * mints) are untouched. The operator may override it at run time
+   * (`POST /solver-rif-target`, kept in the strategy's state).
+   */
+  rifTarget: bigint;
+  /**
+   * The same mode with the target as a SHARE (`REDEEM_RIF_SHARE_BPS`, default 0 = unset) of
+   * the solver's float value (USD₮0 + its own RIF at MoC's price): 5000 holds it 50:50, and
+   * the RIF target follows every top-up and the RIF price. Wins over `rifTarget`.
+   */
+  rifShareBps: bigint;
 }
 
 /** `REDEEM_SWAP_OUT`: `token:fee` pairs (fee = the USD₮0/token Oku pool tier). */
@@ -635,6 +650,8 @@ function loadRedeem(env: Env): RedeemConfig | undefined {
     rifSlippageBps: bps(env, "REDEEM_RIF_SLIPPAGE_BPS", 20),
     mintFill: flag(env, "REDEEM_MINT_FILL", true),
     mintGasEstimate: posInt(env, "REDEEM_MINT_GAS_ESTIMATE", 500_000),
+    rifTarget: fixed(env, "REDEEM_RIF_TARGET", "0", 18),
+    rifShareBps: bps(env, "REDEEM_RIF_SHARE_BPS", 0),
   };
 }
 

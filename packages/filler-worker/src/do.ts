@@ -7,6 +7,7 @@ import {
   fillReporter,
   fmtUnits,
   LOW_RBTC_OPS,
+  RIF_TARGET_EXCESS_BPS,
   parseQuoteRequest,
   rifBand,
   walletMix,
@@ -22,7 +23,7 @@ import {
   type SourceHealthJson,
   type TickReport,
 } from "@1delta-x/beta-filler/core";
-import { formatEther, type Address } from "viem";
+import { formatEther, parseUnits, type Address } from "viem";
 
 import { Alerter, emptyAlertState, type AlertState } from "./alerts";
 import { isConfigured, loadFillerConfig, loadWorkerConfig, rpcUrls, type Env, type WorkerConfig } from "./config";
@@ -529,7 +530,13 @@ export class FillerDO extends DurableObject<Env> {
       if (rd) {
         try {
           const f = await rd.readFloats(now);
-          if (f.lowUsdt0) await a.raise("low:solver-USDT0", `redeem solver ${rd.solver}: USD₮0 float ${fmtUnits(f.usdt0, 6)} below one max fill ${fmtUnits(f.maxFill, 6)}`, now);
+          // RIF-target mode: at the target the USD₮0 float has done its job (it only builds
+          // the RIF), so its alert is the mode's own: below target with no USD₮0 left to
+          // build it, or RIF above the target (a failed-and-redeemed op, or a manual top-up).
+          const atTarget = f.rifTarget > 0n && f.rifPosition >= f.rifTarget;
+          if (f.rifTarget > 0n && !atTarget && f.usdt0 < rd.rc.minFillUsd6) await a.raise("solver:rif-below-target", `redeem solver ${rd.solver}: RIF ${fmtUnits(f.rifPosition, 18)} below its target ${fmtUnits(f.rifTarget, 18)} and no USD₮0 float to build it`, now);
+          if (f.rifTarget > 0n && f.rifPosition > f.rifTarget + (f.rifTarget * RIF_TARGET_EXCESS_BPS) / 10_000n) await a.raise("solver:rif-above-target", `redeem solver ${rd.solver}: RIF ${fmtUnits(f.rifPosition, 18)} above its target ${fmtUnits(f.rifTarget, 18)}: ${fmtUnits(f.rifPosition - f.rifTarget, 18)} RIF to recycle (withdraw-solver-rif)${rd.rifMode().kind === "share" ? ", or top the USD₮0 up" : ""}`, now);
+          if (f.lowUsdt0 && f.rifTarget === 0n) await a.raise("low:solver-USDT0", `redeem solver ${rd.solver}: USD₮0 float ${fmtUnits(f.usdt0, 6)} below one max fill ${fmtUnits(f.maxFill, 6)}`, now);
           if (f.lowRbtc) await a.raise("low:solver-RBTC", `redeem solver ${rd.solver}: RBTC float ${formatEther(f.rbtc)} below ${LOW_RBTC_OPS} MoC exec fees (${formatEther(f.execFee * LOW_RBTC_OPS)})`, now);
           if (rd.subsidyLeftUsd6() === 0n) await a.raise("redeem:subsidy", `REDEMPTION_SUBSIDY_USD spent (${fmtUnits(rd.subsidySpentUsd6, 6)}): USDRIF sells now fall back, not redemption-backed`, now);
         } catch (e) {
@@ -704,6 +711,27 @@ export class FillerDO extends DurableObject<Env> {
         const r = await engine.withdrawSolverRifNow();
         this.log(`admin: withdraw-solver-rif → ${r.status}${r.reason ? ` (${r.reason})` : ""}`);
         return json(r.reason ? { ...r, reason: redact(r.reason, rpcUrls(this.env)) } : r);
+      }
+      if (path === "/solver-rif-target" && method === "POST") {
+        // RIF-target mode on the redeem solver, switched at run time (no deploy, no tx):
+        // {"rif":"20000"} on at 20,000 RIF, {"rif":"50%"} on at half the float's value (it
+        // follows top-ups and the RIF price), {"rif":"0"} off, {"rif":null} back to the env.
+        const text = await request.text();
+        const usage = 'body must be JSON {"rif": "<RIF, decimal>" | "<1-99>%" | null}';
+        if (text.length > 1024) return json({ error: "body too large" }, 413);
+        let body: unknown;
+        try {
+          body = JSON.parse(text);
+        } catch {
+          return json({ error: usage }, 400);
+        }
+        const raw = (body as { rif?: unknown } | null)?.rif;
+        const share = typeof raw === "string" && /^[1-9]\d?%$/.test(raw);
+        if (raw !== null && !share && (typeof raw !== "string" || !/^\d{1,12}(\.\d{1,18})?$/.test(raw))) return json({ error: usage }, 400);
+        const engine = await this.getEngine();
+        const r = await engine.setSolverRifTarget(raw === null ? undefined : share ? { shareBps: BigInt(raw.slice(0, -1)) * 100n } : { rif: parseUnits(raw, 18) });
+        this.log(`admin: solver-rif-target ${raw === null ? "→ env" : raw === "0" ? "OFF" : share ? `${raw} of the float` : `${raw} RIF`} → ${r.status}${r.reason ? ` (${r.reason})` : ""}`);
+        return json(r);
       }
       if (path === "/approve-solver-rif" && method === "POST") {
         // The EOA's one-time RIF approval of the redeem solver (its funder): RIF fills then

@@ -377,6 +377,19 @@ fill is "redemption-backed"; the RIF arrives on the solver ~3–6 blocks later.
   `REDEEM_SOLVER` (unset = off), `REDEMPTION_SUBSIDY_USD` 250, `REDEEM_MIN_FILL_USD` 5,
   `REDEEM_GAS_ESTIMATE` 470000 (fork-measured 414–425k execution), `REDEEM_SLIPPAGE_BPS` 50
   (shared with the rebalancer).
+- **RIF-target mode** (off by default; `REDEEM_RIF_TARGET` in RIF, or at run time
+  `POST /solver-rif-target {"rif":"20000"}` / `{"rif":"0"}` off / `{"rif":null}` back to the
+  env value; `scripts/admin.sh solver-rif-target <RIF>|<1-99>%|off|default`). The target may
+  instead be a SHARE of the float's value (`{"rif":"50%"}`, `REDEEM_RIF_SHARE_BPS`): RIF is
+  held at that share of USD₮0 + own RIF at MoC's price, so the RIF target follows every
+  USD₮0 top-up and the RIF price; a share wins over an amount. The solver's RIF float
+  is the standing inventory: RIF buys pay from it and their redemption refills it, so it never
+  needs a swap back. The fills that turn USD₮0 into RIF (USDRIF → USD₮0 / X) only BUILD it:
+  each is sized to the room left under the target and, at the target, left to the other
+  routes (and not quoted). The position is the solver's own RIF: balance + its queued
+  redemptions' `qACmin` − what it owes the funder. `/health` → `redemption.rifTargetMode`.
+  Alerts replace the USD₮0 one while it is on: RIF below target with no USD₮0 to build it,
+  and RIF more than 10 % above target (to recycle with `withdraw-solver-rif`).
 - **Mint mirror** (`REDEEM_MINT_FILL`, default on; `src/redeem.ts` header): RIF → USD₮0 / X
   (`executeFillAndMint` / `executeSwapFillAndMint`: the maker's RIF minted to USDRIF in the
   fill tx) and RIF / USD₮0 → USDRIF (`executeFillSwapAndMint`: paid from the solver's USDRIF

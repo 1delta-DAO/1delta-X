@@ -75,6 +75,7 @@ interface World {
   firstOperId: bigint;
   owner: Address;
   preview: { received: bigint; paid: bigint };
+  previewScale?: boolean;
   /** The RIF caps (`maxOutflowPerFill` / `outflowBudget` read with RIF). */
   rifMaxFill: bigint;
   rifWindow: { start: bigint; used: bigint; limit: bigint };
@@ -120,6 +121,8 @@ function fakeChain(over: Partial<World> = {}) {
     sent: [],
     ...over,
   };
+  /** With `previewScale`: what the last partial preview paid (the simulation then pays the same). */
+  let simPaid: bigint | undefined;
   const pub: Record<string, unknown> = {
     getGasPrice: async () => GAS_PRICE,
     getBalance: async ({ address }: { address: Address }) => (address.toLowerCase() === SOLVER.toLowerCase() ? w.solverRbtc : 10n ** 16n),
@@ -132,8 +135,13 @@ function fakeChain(over: Partial<World> = {}) {
     },
     readContract: async ({ functionName, address, args }: { functionName: string; address: string; args?: unknown[] }) => {
       switch (functionName) {
-        case "previewFill":
-          return [0n, [w.preview.received], [w.preview.paid]];
+        case "previewFill": {
+          // `previewScale`: a partial fill previews pro rata (the default answers the whole order).
+          const fill = args?.[1] as bigint;
+          if (!w.previewScale || fill >= w.preview.received) return [0n, [w.preview.received], [w.preview.paid]];
+          simPaid = (w.preview.paid * fill) / w.preview.received;
+          return [0n, [fill], [simPaid]];
+        }
         case "previewBump":
           return 0n;
         case "balanceOf": {
@@ -176,7 +184,7 @@ function fakeChain(over: Partial<World> = {}) {
       throw new Error(`unexpected read ${functionName}`);
     },
     simulateContract: async ({ functionName }: { functionName: string }) => ({ result: [functionName === "quoteExactOutputSingle" ? w.quoteOut : w.quoteIn, 0n, 0, 0n] }),
-    call: async () => ({ data: encodeFunctionResult({ abi: INVENTORY_SOLVER_ABI, functionName: "executeFillAndRedeem", result: [[w.preview.paid], 2678n] }) }),
+    call: async () => ({ data: encodeFunctionResult({ abi: INVENTORY_SOLVER_ABI, functionName: "executeFillAndRedeem", result: [[simPaid ?? w.preview.paid], 2678n] }) }),
   };
   return { w, chain: { pub, account: ACCOUNT, me: ACCOUNT.address, chainId: 30 } as never };
 }
@@ -210,7 +218,10 @@ describe("redeem config: REDEEM_SOLVER is the switch, every knob has a code defa
       rifSlippageBps: 20n,
       mintFill: true,
       mintGasEstimate: 500_000n,
+      rifTarget: 0n,
+      rifShareBps: 0n,
     });
+    expect(loadConfig({ ...ENV, REDEEM_RIF_TARGET: "20000" }).redeem).toMatchObject({ rifTarget: 20_000n * E18 });
     expect(loadConfig({ ...ENV, REDEEM_SWAP_OUT: "", REDEEM_RIF_FILL: "0" }).redeem).toMatchObject({ swapOut: [], rifFill: false });
     expect(loadConfig({ ...ENV, REDEMPTION_SUBSIDY_USD: "10.5", REDEEM_MIN_FILL_USD: "20" }).redeem).toMatchObject({ subsidyUsd6: 10_500_000n, minFillUsd6: 20_000_000n });
     expect(() => loadConfig({ ...ENV, REDEEM_SOLVER: "0xnope" })).toThrow(/REDEEM_SOLVER/);
@@ -736,5 +747,128 @@ describe("the RIF float shared with the funder (the operator EOA)", () => {
     const v = await strategy(chain).rd.quote(100n * E18, GAS_PRICE, USDRIF, RIF);
     if (!v.ok) throw new Error(v.reason);
     expect(v.candidate.capOut).toBe(20_000n * E18); // the solver's RIF per-fill cap binds
+  });
+});
+
+describe("RIF-target mode: the USDRIF sells only BUILD the RIF float, a switch (REDEEM_RIF_TARGET / the operator)", () => {
+  const TARGET = 20_000n * E18;
+  const on = loadConfig({ ...ENV, REDEEM_RIF_TARGET: "20000" });
+  const sell = () => entry(order(100n * E18, 99_600_000n)) as never;
+  const rif = (n: bigint) => ({ [USD0.toLowerCase()]: 2_000_000_000n, [RIF.toLowerCase()]: n * E18 });
+
+  it("off (the default): a full RIF float changes nothing", async () => {
+    const { w, chain } = fakeChain({ solverBal: rif(50_000n) });
+    const { rd } = strategy(chain);
+    expect(rd.rifMode()).toEqual({ kind: "off" });
+    expect(await rd.consider(sell())).toMatchObject({ status: "pending" });
+    expect(w.sent).toHaveLength(1);
+    expect(rd.health()).toMatchObject({ rifTargetMode: { on: false } });
+  });
+
+  it("on, below the target: the USDRIF sell is taken; at the target it is left to the other routes", async () => {
+    const below = fakeChain({ solverBal: rif(10_000n) });
+    expect(await strategy(below.chain, {}, 99_750_000n, on).rd.consider(sell())).toMatchObject({ status: "pending", paid: 99_600_000n });
+    expect(below.w.sent).toHaveLength(1);
+
+    const at = fakeChain({ solverBal: rif(20_000n) });
+    const { rd } = strategy(at.chain, {}, 99_750_000n, on);
+    const out = await rd.consider(sell());
+    expect(out).toMatchObject({ status: "skipped", strategy: "redeem" });
+    expect(out.reason).toMatch(/not redemption-backed: .*RIF target 20000.*position 20000/);
+    expect(out.final).toBeUndefined();
+    expect(at.w.sent).toHaveLength(0);
+    // …and it is not quoted either, so the app never signs for a fill that will not come.
+    const q = await rd.quote(100n * E18, GAS_PRICE);
+    expect(q).toMatchObject({ ok: false });
+    expect(!q.ok && q.reason).toMatch(/RIF float at its target/);
+    const sw = await rd.quote(100n * E18, GAS_PRICE, USDRIF, WRBTC);
+    expect(!sw.ok && sw.reason).toMatch(/RIF float at its target/);
+  });
+
+  it("the last fill is sized to the room under the target (USD₮0 at MoC's price); a fill-once order larger than it waits", async () => {
+    // 1,000 RIF of room ≈ 48.45 USD₮0 at the pinned pACtp: the 99.6 USD₮0 order is filled in part.
+    const roomUsd6 = (1_000n * E18 * PACTP) / E18 / 10n ** 12n;
+    const { w, chain } = fakeChain({ solverBal: rif(19_000n), previewScale: true });
+    const out = await strategy(chain, {}, 99_750_000n, on).rd.consider(sell());
+    expect(out).toMatchObject({ status: "pending" });
+    const [, , fillIn, maxSpent] = decodeFunctionData({ abi: INVENTORY_SOLVER_ABI, data: w.sent[0]!.data }).args as readonly [unknown, Hex, bigint, bigint];
+    expect(maxSpent).toBeLessThanOrEqual(roomUsd6);
+    expect(maxSpent).toBeGreaterThan((roomUsd6 * 99n) / 100n);
+    expect(fillIn).toBeLessThan(100n * E18);
+
+    const once = fakeChain({ solverBal: rif(19_000n), previewScale: true });
+    const o = order(100n * E18, 99_600_000n);
+    const fo = { ...o, timing: o.timing | (1n << 100n) };
+    const r = await strategy(once.chain, {}, 99_750_000n, on).rd.consider(entry(fo) as never);
+    expect(r.status).toBe("skipped");
+    expect(r.reason).toMatch(/fill-once order.*RIF target/);
+    expect(once.w.sent).toHaveLength(0);
+  });
+
+  it("the position is the solver's OWN RIF: + what its queued redemptions deliver, − what it owes the funder", async () => {
+    const ops = [
+      { opId: "2700", tx: "0x01", qTP: "0", qACmin: (4_000n * E18).toString(), at: 1 },
+      { opId: "2701", tx: "0x02", qTP: "0", qACmin: (9_999n * E18).toString(), at: 2, mint: true as const },
+    ];
+    const { chain } = fakeChain({ solverBal: rif(17_000n), funder: ACCOUNT.address, owed: 3_000n * E18 });
+    const { rd } = strategy(chain, { ops }, 99_750_000n, on);
+    expect(await rd.rifPosition()).toEqual({ target: TARGET, rif: 17_000n * E18, pending: 4_000n * E18, owed: 3_000n * E18, position: 18_000n * E18, room: 2_000n * E18 });
+    const f = await rd.readFloats();
+    expect(f).toMatchObject({ rifTarget: TARGET, rifPosition: 18_000n * E18 });
+    expect(rd.health()).toMatchObject({ rifTargetMode: { on: true, source: "REDEEM_RIF_TARGET", targetRif: "20000.000000", positionRif: "18000.000000", roomRif: "2000.000000", buildingWithUsdrifSells: true } });
+  });
+
+  it("the float-neutral fills are untouched at the target: a RIF buy still pays from the float and refills it", async () => {
+    const qFloor = (((100n * E18 * E18) / PACTP) * (10_000n - 20n - 20n)) / 10_000n;
+    const { w, chain } = fakeChain({ solverBal: rif(30_000n), preview: { received: 100n * E18, paid: qFloor } });
+    const buy = order(100n * E18, 0n, { legsOut: [{ token: RIF, start: qFloor, end: 0n, recipient: zeroAddress }] });
+    expect(await strategy(chain, {}, 99_750_000n, on).rd.consider(entry(buy) as never)).toMatchObject({ status: "pending", paid: qFloor });
+    expect(decodeFunctionData({ abi: INVENTORY_SOLVER_ABI, data: w.sent[0]!.data }).functionName).toBe("executeFillSwapAndRedeem");
+  });
+
+  it("the operator's switch overrides the config in both directions, persists, and can be handed back", async () => {
+    let saves = 0;
+    const state: RedeemState = {};
+    const { chain } = fakeChain({ solverBal: rif(20_000n) });
+    const rd = new RedeemFiller(on, chain, new Guard(on.gas), new GasRatios(on.gas.defaultReceiptRatioPpm), () => {}, state, () => saves++, { altGross: async () => 99_750_000n, rbtcToUsd6 });
+    rd.setRifTarget({ rif: 0n }); // off although REDEEM_RIF_TARGET is set
+    expect([rd.rifMode().kind, state.rifTarget, saves]).toEqual(["off", "0", 1]);
+    saves = 0;
+    expect(await rd.consider(sell())).toMatchObject({ status: "pending" });
+    saves = 0;
+    rd.setRifTarget({ rif: 5_000n * E18 });
+    expect(rd.rifMode()).toEqual({ kind: "amount", rif: 5_000n * E18, source: "admin" });
+    expect(rd.health()).toMatchObject({ rifTargetMode: { on: true, source: "admin", targetRif: "5000.000000" } });
+    rd.setRifTarget(undefined);
+    expect([rd.rifMode(), "rifTarget" in state, saves]).toEqual([{ kind: "amount", rif: TARGET, source: "REDEEM_RIF_TARGET" }, false, 2]);
+  });
+
+  it("a SHARE target holds the float's value split: it follows a USD₮0 top-up, and wins over an amount", async () => {
+    const half = loadConfig({ ...ENV, REDEEM_RIF_TARGET: "1", REDEEM_RIF_SHARE_BPS: "5000" });
+    const bal = (usd: bigint, n: bigint) => ({ [USD0.toLowerCase()]: usd * 1_000_000n, [RIF.toLowerCase()]: n * E18 });
+    const inRif = (usd: bigint) => (usd * 1_000_000n * 10n ** 30n) / PACTP;
+    // 2,000 USD₮0 beside 10,000 RIF (≈ $485): RIF is under half, so the sell is taken.
+    const under = fakeChain({ solverBal: bal(2_000n, 10_000n) });
+    const a = strategy(under.chain, {}, 99_750_000n, half).rd;
+    const target = (10_000n * E18 + inRif(2_000n)) / 2n;
+    expect(await a.rifPosition()).toMatchObject({ target, position: 10_000n * E18, room: target - 10_000n * E18 });
+    expect(await a.consider(sell())).toMatchObject({ status: "pending", paid: 99_600_000n });
+    await a.readFloats();
+    expect(a.health()).toMatchObject({ rifTargetMode: { on: true, source: "REDEEM_RIF_SHARE_BPS", targetShare: "50%", buildingWithUsdrifSells: true } });
+    // 2,000 USD₮0 beside 50,000 RIF (≈ $2,420): RIF is over half, the sell is left and not quoted.
+    const over = fakeChain({ solverBal: bal(2_000n, 50_000n) });
+    const b = strategy(over.chain, {}, 99_750_000n, half).rd;
+    expect(await b.consider(sell())).toMatchObject({ status: "skipped" });
+    expect(await b.quote(100n * E18, GAS_PRICE)).toMatchObject({ ok: false });
+    // …until the operator tops the USD₮0 up: the same RIF is under half of the larger float again.
+    const topped = fakeChain({ solverBal: bal(5_000n, 50_000n) });
+    expect(await strategy(topped.chain, {}, 99_750_000n, half).rd.consider(sell())).toMatchObject({ status: "pending" });
+    // The operator's share replaces a run-time amount, and the other way round.
+    const state: RedeemState = {};
+    const rd = new RedeemFiller(on, over.chain, new Guard(on.gas), new GasRatios(on.gas.defaultReceiptRatioPpm), () => {}, state, () => {}, { altGross: async () => 99_750_000n, rbtcToUsd6 });
+    rd.setRifTarget({ shareBps: 5_000n });
+    expect([rd.rifMode(), state]).toEqual([{ kind: "share", bps: 5_000n, source: "admin" }, { rifShareBps: "5000" }]);
+    rd.setRifTarget({ rif: 7n });
+    expect(state).toEqual({ rifTarget: "7" });
   });
 });

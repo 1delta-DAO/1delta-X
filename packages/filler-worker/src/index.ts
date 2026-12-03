@@ -20,6 +20,7 @@ const ADMIN_ROUTES: Record<string, string> = {
   "/rebalance-rif": "POST",
   "/rebalance-spot": "POST",
   "/withdraw-solver-rif": "POST",
+  "/solver-rif-target": "POST",
   "/approve-solver-rif": "POST",
 };
 

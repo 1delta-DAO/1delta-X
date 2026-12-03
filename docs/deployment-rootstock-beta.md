@@ -256,6 +256,13 @@ works the same way: mints deliver USDRIF to the solver, a USDRIF buy pays from t
 first and borrows the rest from the EOA, and `withdraw-solver-rif` returns whichever loan is
 open (RIF first, then USDRIF).
 
+**RIF-target mode** (optional, off by default): `scripts/admin.sh solver-rif-target 20000`
+makes the USDRIF sells stop once the solver's own RIF reaches 20,000 (`off` / `default` undo
+it; no deploy, no tx). `solver-rif-target 50%` holds RIF at half the float's value instead
+(USD₮0 + RIF at MoC's price), so the target grows with each USD₮0 top-up. RIF buys keep
+filling from the float, which their redemptions refill.
+See `packages/beta-filler/README.md`, "RIF-target mode".
+
 **Report:** `cd packages/beta-filler && REDEEM_SOLVERS=<address> EXCLUDE=<team,test wallets>
 npx tsx e2e/redemption-report.ts` (chain data only; `FORMAT=md` for the thread).
 

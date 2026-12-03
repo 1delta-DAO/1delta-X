@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Filler admin shortcuts. Reads FILLER_ADMIN_URL + ADMIN_TOKEN from ../.admin.env
 # (gitignored) or the environment.
-#   scripts/admin.sh pause | resume | status | fills | pools [refresh] | tick | rebalance-rif | rebalance-spot | withdraw-solver-rif | dry-run on|off
+#   scripts/admin.sh pause | resume | status | fills | pools [refresh] | tick | rebalance-rif | rebalance-spot | withdraw-solver-rif | approve-solver-rif | solver-rif-target <RIF>|off|default | dry-run on|off
 set -euo pipefail
 here="$(cd "$(dirname "$0")/.." && pwd)"
 [ -f "$here/.admin.env" ] && set -a && . "$here/.admin.env" && set +a
@@ -17,7 +17,10 @@ case "${1:-}" in
   tick)    call POST /tick ;;
   rebalance-rif) call POST /rebalance-rif '{}' ;;
   withdraw-solver-rif) call POST /withdraw-solver-rif '{}' ;;
+  approve-solver-rif) call POST /approve-solver-rif '{}' ;;
+  # RIF-target mode on the redeem solver: a RIF amount or a share of the float (50%) turns it on, `off` off, `default` = the env.
+  solver-rif-target) case "${2:-}" in off) call POST /solver-rif-target '{"rif":"0"}' ;; default) call POST /solver-rif-target '{"rif":null}' ;; [1-9]%|[1-9][0-9]%) call POST /solver-rif-target "{\"rif\":\"$2\"}" ;; ''|*[!0-9.]*) echo "solver-rif-target <RIF>|<1-99>%|off|default" >&2; exit 2 ;; *) call POST /solver-rif-target "{\"rif\":\"$2\"}" ;; esac ;;
   rebalance-spot) call POST /rebalance-spot '{}' ;;
   dry-run) case "${2:-}" in on) call POST /dry-run '{"on":true}' ;; off) call POST /dry-run '{"on":false}' ;; *) echo "dry-run on|off" >&2; exit 2 ;; esac ;;
-  *) echo "usage: $0 pause|resume|status|fills|pools [refresh]|tick|rebalance-rif|rebalance-spot|withdraw-solver-rif|dry-run on|off" >&2; exit 2 ;;
+  *) echo "usage: $0 pause|resume|status|fills|pools [refresh]|tick|rebalance-rif|rebalance-spot|withdraw-solver-rif|approve-solver-rif|solver-rif-target <RIF>|<1-99>%|off|default|dry-run on|off" >&2; exit 2 ;;
 esac

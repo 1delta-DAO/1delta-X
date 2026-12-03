@@ -163,6 +163,10 @@ export interface RedeemState {
   ops?: Array<{ opId: string; tx: string; qTP: string; qACmin: string; at: number; mint?: true }>;
   /** Ops seen executed (the queue head passed them). */
   opsDone?: number;
+  /** The operator's run-time RIF target (RIF wei; "0" = mode off). Unset = `REDEEM_RIF_TARGET`. */
+  rifTarget?: string;
+  /** The operator's run-time RIF SHARE target (bps of the float's value); set instead of `rifTarget`. */
+  rifShareBps?: string;
 }
 
 /** The solver's balances as last read (cached for /health and the low-float alerts). */
@@ -182,7 +186,13 @@ export interface SolverFloats {
   /** USD₮0 below one max fill / RBTC below {@link LOW_RBTC_OPS} ops (B.7). */
   lowUsdt0: boolean;
   lowRbtc: boolean;
+  /** RIF-target mode (0 = off) and the solver's own RIF position against it ({@link RedeemFiller.rifPosition}). */
+  rifTarget: bigint;
+  rifPosition: bigint;
 }
+
+/** RIF-target mode: the position alerts as "above target" beyond this margin (bps of the target). */
+export const RIF_TARGET_EXCESS_BPS = 1_000n;
 
 /** The RBTC float alert line: this many redemptions' exec fees (B.7). */
 export const LOW_RBTC_OPS = 20n;
@@ -396,6 +406,70 @@ export class RedeemFiller {
     return gasShape("redeem", "pull", recvToken, payToken, this.solver);
   }
 
+  // ── RIF-target mode ────────────────────────────────────────────────────────
+
+  /**
+   * The RIF target in force: the operator's run-time setting, else the env's. A SHARE
+   * (`bps` of the float's value, USD₮0 + own RIF at MoC's price) follows top-ups and the RIF
+   * price; an AMOUNT is a fixed RIF figure. A share wins over an amount set beside it.
+   */
+  rifMode(): { kind: "off" } | { kind: "amount"; rif: bigint; source: string } | { kind: "share"; bps: bigint; source: string } {
+    const st = this.state;
+    const admin = st.rifTarget !== undefined || st.rifShareBps !== undefined;
+    const bps = admin ? BigInt(st.rifShareBps ?? "0") : this.rc.rifShareBps;
+    const rif = admin ? BigInt(st.rifTarget ?? "0") : this.rc.rifTarget;
+    if (bps > 0n) return { kind: "share", bps, source: admin ? "admin" : "REDEEM_RIF_SHARE_BPS" };
+    if (rif > 0n) return { kind: "amount", rif, source: admin ? "admin" : "REDEEM_RIF_TARGET" };
+    return { kind: "off" };
+  }
+
+  /** Admin: set the run-time target (`rif` 0 = off), or `undefined` to follow the env again. */
+  setRifTarget(v: { rif: bigint } | { shareBps: bigint } | undefined): void {
+    delete this.state.rifTarget;
+    delete this.state.rifShareBps;
+    if (v && "shareBps" in v) this.state.rifShareBps = v.shareBps.toString();
+    else if (v) this.state.rifTarget = v.rif.toString();
+    this.persist();
+  }
+
+  /**
+   * The solver's OWN RIF: its balance, plus what its queued redemptions will deliver at
+   * least (`qACmin`: a RIF buy's payout is out until its refill executes), less what it owes
+   * the funder. `room` = what is left under `target` (0 = mode off). In share mode the
+   * target is `bps` of the float's value in RIF: a fill moves USD₮0 into RIF at about that
+   * value, so the target stands still while the room closes.
+   */
+  async rifPosition(): Promise<{ target: bigint; rif: bigint; pending: bigint; owed: bigint; position: bigint; room: bigint }> {
+    const { cfg, chain } = this;
+    const mode = this.rifMode();
+    const funder = (await chain.pub.readContract({ address: this.solver, abi: INVENTORY_SOLVER_ABI, functionName: "funder" })) as Address;
+    const [rif, owed] = await Promise.all([
+      balanceOf(chain, cfg.tokens.rif, this.solver),
+      lc(funder) === lc(zeroAddress) ? Promise.resolve(0n) : (chain.pub.readContract({ address: this.solver, abi: INVENTORY_SOLVER_ABI, functionName: "owedToFunder", args: [funder, cfg.tokens.rif] }) as Promise<bigint>),
+    ]);
+    const pending = (this.state.ops ?? []).reduce((a, o) => (o.mint ? a : a + BigInt(o.qACmin)), 0n);
+    const gross = rif + pending;
+    const position = gross > owed ? gross - owed : 0n;
+    let target = mode.kind === "amount" ? mode.rif : 0n;
+    if (mode.kind === "share") {
+      const [usdt0, pACtp] = await Promise.all([balanceOf(chain, cfg.tokens.usdt0, this.solver), mocPACtp(chain, cfg)]);
+      target = ((position + (usdt0 * 10n ** 30n) / pACtp) * mode.bps) / 10_000n;
+    }
+    return { target, rif, pending, owed, position, room: target > position ? target - position : 0n };
+  }
+
+  /**
+   * RIF-target mode's bound on a fill that turns USD₮0 into RIF (USDRIF → USD₮0 / X): the
+   * USD₮0 value, at MoC's price, of the room under the target. `undefined` = mode off.
+   */
+  private async rifRoomUsd6(): Promise<{ usd6: bigint; note: string } | undefined> {
+    const mode = this.rifMode();
+    if (mode.kind === "off") return undefined;
+    const [p, pACtp] = await Promise.all([this.rifPosition(), mocPACtp(this.chain, this.cfg)]);
+    const share = mode.kind === "share" ? ` (${Number(mode.bps) / 100} % of the float)` : "";
+    return { usd6: (p.room * pACtp) / 10n ** 18n / 10n ** 12n, note: `RIF target ${fmtUnits(p.target, 18)}${share}, position ${fmtUnits(p.position, 18)} RIF` };
+  }
+
   /** `qACmin` for `rif` RIF: less the MoC fee and `slippageBps`. */
   private static floorRif(rif: bigint, slippageBps: bigint): bigint {
     return (rif * (10_000n - MOC_FEE_BPS - slippageBps)) / 10_000n;
@@ -448,8 +522,9 @@ export class RedeemFiller {
     const cap = await this.capacity();
     let pv = await previewFill(chain, cfg.lens, order, fillable, this.solver, gasPrice);
     const paidFull = pv.paid[0] ?? 0n;
-    const capPaid = [cap.bal, cap.maxFill, cap.window].reduce((a, b) => (a < b ? a : b));
-    const why = `float ${fmtUnits(cap.bal, 6)}, per-fill cap ${fmtUnits(cap.maxFill, 6)}, window left ${fmtUnits(cap.window, 6)} USD₮0`;
+    const room = await this.rifRoomUsd6();
+    const capPaid = [cap.bal, cap.maxFill, cap.window, ...(room ? [room.usd6] : [])].reduce((a, b) => (a < b ? a : b));
+    const why = `float ${fmtUnits(cap.bal, 6)}, per-fill cap ${fmtUnits(cap.maxFill, 6)}, window left ${fmtUnits(cap.window, 6)} USD₮0${room ? `, ${room.note}` : ""}`;
     let fillAmount = capFillAmount(fillable, paidFull, capPaid);
     if (fillAmount !== fillable && isFillOnce(order)) return this.fallback(orderHash, `fill-once order: the whole order (pay ${fmtUnits(paidFull, 6)}) exceeds the solver's capacity (${why})`, cap.maxFill < paidFull);
     if (fillAmount === 0n) return this.fallback(orderHash, `solver capacity exhausted (${why})`);
@@ -506,10 +581,11 @@ export class RedeemFiller {
     if (paid === 0n || received === 0n) return this.fallback(orderHash, "zero-sized preview", true);
     let usdt0In = await quoteSingleOut(chain, cfg, t.usdt0, k.out, k.fee, paid);
     const fullIn = usdt0In;
-    const capPaid = [cap.bal, cap.maxFill, cap.window].reduce((a, b) => (a < b ? a : b));
+    const room = await this.rifRoomUsd6();
+    const capPaid = [cap.bal, cap.maxFill, cap.window, ...(room ? [room.usd6] : [])].reduce((a, b) => (a < b ? a : b));
     let fillAmount = fillable;
     if (maxInOf(usdt0In) > capPaid) {
-      const sized = this.sizeFill(orderHash, order, fillable, maxInOf(usdt0In), capPaid, `float ${fmtUnits(cap.bal, 6)}, per-fill cap ${fmtUnits(cap.maxFill, 6)}, window left ${fmtUnits(cap.window, 6)} USD₮0 for the swap`, cap.maxFill);
+      const sized = this.sizeFill(orderHash, order, fillable, maxInOf(usdt0In), capPaid, `float ${fmtUnits(cap.bal, 6)}, per-fill cap ${fmtUnits(cap.maxFill, 6)}, window left ${fmtUnits(cap.window, 6)} USD₮0 for the swap${room ? `, ${room.note}` : ""}`, cap.maxFill);
       if (typeof sized !== "bigint") return sized;
       fillAmount = sized;
       pv = await previewFill(chain, cfg.lens, order, fillAmount, this.solver, gasPrice);
@@ -1003,7 +1079,7 @@ export class RedeemFiller {
   async readFloats(now: number = Date.now()): Promise<SolverFloats> {
     const { cfg, chain } = this;
     const s = this.solver;
-    const [cap, rif, usdrif, fund] = await Promise.all([this.capacity(), balanceOf(chain, cfg.tokens.rif, s), balanceOf(chain, cfg.tokens.usdrif, s), this.funderRif()]);
+    const [cap, rif, usdrif, fund, pos] = await Promise.all([this.capacity(), balanceOf(chain, cfg.tokens.rif, s), balanceOf(chain, cfg.tokens.usdrif, s), this.funderRif(), this.rifPosition()]);
     this.floats = {
       at: now,
       usdt0: cap.bal,
@@ -1016,12 +1092,15 @@ export class RedeemFiller {
       funderApproved: fund.allowance > 0n,
       lowUsdt0: cap.bal < cap.maxFill,
       lowRbtc: cap.rbtc < cap.execFee * LOW_RBTC_OPS,
+      rifTarget: pos.target,
+      rifPosition: pos.position,
     };
     return this.floats;
   }
 
   /** The `/health` block (JSON-safe). */
   health(): Record<string, unknown> {
+    const mode = this.rifMode();
     const f = this.floats;
     const st = this.state;
     return {
@@ -1041,6 +1120,19 @@ export class RedeemFiller {
             lowRbtc: f.lowRbtc,
           }
         : null,
+      // RIF-target mode: off, or the target, the solver's own RIF against it (as last read)
+      // and whether the USDRIF sells that build it are still taken.
+      rifTargetMode:
+        mode.kind === "off"
+          ? { on: false }
+          : {
+              on: true,
+              source: mode.source,
+              ...(mode.kind === "share" ? { targetShare: `${Number(mode.bps) / 100}%` } : {}),
+              // A share's RIF figure is as of the last float read; an amount is the setting itself.
+              ...(mode.kind === "amount" ? { targetRif: fmtUnits(mode.rif, 18) } : f ? { targetRif: fmtUnits(f.rifTarget, 18) } : {}),
+              ...(f && (mode.kind === "share" || f.rifTarget === mode.rif) ? { positionRif: fmtUnits(f.rifPosition, 18), roomRif: fmtUnits(f.rifTarget > f.rifPosition ? f.rifTarget - f.rifPosition : 0n, 18), buildingWithUsdrifSells: f.rifPosition < f.rifTarget } : {}),
+            },
       pendingOpIds: (st.ops ?? []).map((o) => o.opId),
       opsExecuted: st.opsDone ?? 0,
       subsidySpentUsd: fmtUnits(this.subsidySpentUsd6, 6),
@@ -1155,8 +1247,9 @@ export class RedeemFiller {
     if (k.kind === "swapOut") return this.quoteSwap(amountIn, gasPrice, k);
     if (k.kind === "rifIn") return this.quoteRifIn(amountIn, gasPrice, k);
     if (k.kind === "usdrifOut") return this.quoteUsdrifOut(amountIn, gasPrice, k);
-    const cap = await this.capacity();
-    const capOut = [cap.bal, cap.maxFill, cap.window].reduce((a, b) => (a < b ? a : b));
+    const [cap, room] = await Promise.all([this.capacity(), this.rifRoomUsd6()]);
+    if (room && room.usd6 < this.rc.minFillUsd6) return { ok: false, reason: `redeem: RIF float at its target (${room.note})` };
+    const capOut = [cap.bal, cap.maxFill, cap.window, ...(room ? [room.usd6] : [])].reduce((a, b) => (a < b ? a : b));
     const value = (amountIn * (10_000n - MOC_FEE_BPS)) / 10_000n / 10n ** 12n;
     if (value < this.rc.minFillUsd6) return { ok: false, reason: "redeem: below REDEEM_MIN_FILL_USD" };
     if (cap.rbtc < cap.execFee) return { ok: false, reason: "redeem: solver RBTC float short" };
@@ -1173,7 +1266,8 @@ export class RedeemFiller {
     const { cfg, chain, rc } = this;
     const value = (amountIn * (10_000n - MOC_FEE_BPS)) / 10_000n / 10n ** 12n;
     if (value < rc.minFillUsd6) return { ok: false, reason: "redeem: below REDEEM_MIN_FILL_USD" };
-    const cap = await this.capacity();
+    const [cap, room] = await Promise.all([this.capacity(), this.rifRoomUsd6()]);
+    if (room && room.usd6 < rc.minFillUsd6) return { ok: false, reason: `redeem: RIF float at its target (${room.note})` };
     if (cap.rbtc < cap.execFee) return { ok: false, reason: "redeem: solver RBTC float short" };
     const blocker = await mocRedeemBlocker(chain, cfg, await rifForUsdrif(chain, cfg, amountIn));
     if (blocker) return { ok: false, reason: `redeem: ${blocker}` };
@@ -1183,7 +1277,7 @@ export class RedeemFiller {
     const costUsd6 = await this.deps.rbtcToUsd6(gasPrice * gasUnits + cap.execFee);
     if (costUsd6 === undefined) return { ok: false, reason: "redeem: cannot price gas" };
     // The swap's USD₮0 is what the caps bound (with its slippage allowance on top).
-    const capUsd6 = ([cap.bal, cap.maxFill, cap.window].reduce((a, b) => (a < b ? a : b)) * 10_000n) / (10_000n + rc.rifSlippageBps);
+    const capUsd6 = ([cap.bal, cap.maxFill, cap.window, ...(room ? [room.usd6] : [])].reduce((a, b) => (a < b ? a : b)) * 10_000n) / (10_000n + rc.rifSlippageBps);
     const toOut = (usd6: bigint) => (usd6 * grossOut) / value;
     return { ok: true, candidate: { strategy: "redeem", delivery: "pull", grossOut, capOut: toOut(capUsd6), costOut: toOut(costUsd6), gasUnits, source: "redemption", subsidyRoomOut: toOut(this.subsidyLeftUsd6()) } };
   }

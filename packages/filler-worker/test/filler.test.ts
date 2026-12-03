@@ -171,6 +171,12 @@ describe("pause, resume, dry run", () => {
     expect((await tick(stub)).sent).toBeDefined();
     expect(world.sent).toHaveLength(1);
   });
+
+  it("POST /solver-rif-target validates its body; with the redeem strategy off it changes nothing", async () => {
+    const stub = freshFiller();
+    for (const bad of [{}, { rif: 20000 }, { rif: "-1" }, { rif: "1e4" }, { rif: "abc" }, { rif: "0%" }, { rif: "100%" }, { rif: "50.5%" }]) expect((await doCall(stub, "POST", "/solver-rif-target", bad)).status).toBe(400);
+    for (const ok of [{ rif: "20000" }, { rif: "50%" }, { rif: "0" }, { rif: null }]) expect((await doCall(stub, "POST", "/solver-rif-target", ok)).body).toMatchObject({ status: "skipped", reason: expect.stringMatching(/REDEEM_SOLVER unset/) });
+  });
 });
 
 describe("admin API", () => {

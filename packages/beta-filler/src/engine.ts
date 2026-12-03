@@ -684,6 +684,21 @@ export class Engine {
   }
 
   /**
+   * Admin: RIF-target mode on the redeem solver (./redeem.ts `rifMode`): `rif` = the target
+   * in RIF wei (0 = off), `shareBps` = the target as a share of the float's value,
+   * `undefined` = follow the env again. No tx: it only changes which USDRIF sells the
+   * strategy takes, from the next order on.
+   */
+  async setSolverRifTarget(rif: { rif: bigint } | { shareBps: bigint } | undefined): Promise<{ status: "set" | "skipped"; reason?: string; mode?: unknown }> {
+    const rd = this.redeem;
+    if (!rd) return { status: "skipped", reason: "the redeem strategy is off (REDEEM_SOLVER unset)" };
+    rd.setRifTarget(rif);
+    await this.saveIfDirty();
+    await rd.readFloats(this.now()).catch(() => undefined);
+    return { status: "set", mode: (rd.health() as { rifTargetMode?: unknown }).rifTargetMode };
+  }
+
+  /**
    * Admin: this EOA's one-time RIF approval of the redeem solver, so RIF fills may draw the
    * shortfall from the EOA's RIF (the solver's `funder`, ./redeem.ts). Refused while another
    * tx is outstanding; "skipped" when already granted.
