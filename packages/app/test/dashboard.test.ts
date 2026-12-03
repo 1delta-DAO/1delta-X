@@ -3,7 +3,7 @@ import { hashOrderStruct, orderToJson, type Order } from "@1delta-x/sdk";
 import { encodeAbiParameters, zeroAddress } from "viem";
 
 import { pinnedToken } from "../src/config/markets";
-import { dashStats, fillerName, nettedUsd, toDashFill, turnoverShares, type FillWire } from "../src/lib/dashboard";
+import { backingOf, dashStats, fillerName, nettedUsd, toDashFill, turnoverShares, type FillWire } from "../src/lib/dashboard";
 import { hopsOf, hopUsd, SWAP_V3_TOPIC } from "../src/lib/turnover";
 import { buildOrder } from "../src/lib/order";
 
@@ -145,5 +145,31 @@ describe("turnover: every pool hop a fill ran", () => {
     expect(turnoverShares([routed, inventory], tt).get(routed.id)).toBe(99.8);
     const s = dashStats(30, [routed, inventory], (T0 + 60) * 1000, 7, tt);
     expect([s.volume, s.turnover]).toEqual([70, 119.8]);
+  });
+});
+
+describe("dashboard backing", () => {
+  const REDEEM = "0x8ebfd8ee6736b5797d77b1b5b22ebe7b668e2743";
+  const fill = (solver: string, pay: string, recv: string) => ({ solver, pay, recv });
+
+  it("splits the redeem solver's fills into redemption- and mint-backed by pair", () => {
+    expect(backingOf(30, fill(REDEEM, "USDRIF", "USD₮0"))).toBe("redemption");
+    expect(backingOf(30, fill(REDEEM, "USD₮0", "RIF"))).toBe("redemption"); // swapped to USDRIF, redeemed
+    expect(backingOf(30, fill(REDEEM, "RIF", "USD₮0"))).toBe("mint");
+    expect(backingOf(30, fill(REDEEM, "USD₮0", "USDRIF"))).toBe("mint");
+    expect(backingOf(30, fill(INVENTORY, "USDRIF", "USD₮0"))).toBe("inventory");
+    expect(backingOf(30, fill("0x5987a4afe1b680dac657506b69c56b06ffe86cd1", "USDRIF", "WRBTC"))).toBe("route");
+    expect(backingOf(30, fill("0x00000000000000000000000000000000000000bb", "USDRIF", "USD₮0"))).toBe("other");
+  });
+
+  it("states the redemption-backed volume apart", () => {
+    const fills = [
+      toDashFill(30, wire(order("sell", 11n), 40n * 10n ** 18n, T0, { solver: REDEEM }), usd),
+      toDashFill(30, wire(order("sell", 12n), 10n * 10n ** 18n, T0 + 1), usd),
+    ];
+    const s = dashStats(30, fills, (T0 + 60) * 1000);
+    expect(s.redemption).toEqual({ fills: 1, volume: 40 });
+    expect(s.mint).toEqual({ fills: 0, volume: 0 });
+    expect(s.backings.map((b) => [b.key, b.volume])).toEqual([["Money on Chain redemption", 40], ["1delta inventory", 10]]);
   });
 });

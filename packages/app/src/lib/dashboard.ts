@@ -148,22 +148,54 @@ export function toDashFill(
   };
 }
 
-/** Who filled it, by the `OrderFilled` taker: the beta's known fillers by name, else the address. */
-const FILLERS: Record<number, Record<string, string>> = {
+/**
+ * What paid the maker: a Money on Chain redemption or mint in the fill transaction (the
+ * redeem solver), the filler's own wallet inventory, a DEX route (the routing solvers),
+ * or a filler we do not know.
+ */
+export type Backing = "redemption" | "mint" | "inventory" | "route" | "other";
+
+/** Who filled it, by the `OrderFilled` taker: the beta's known fillers by name and what backs their fills. */
+const FILLERS: Record<number, Record<string, { name: string; backing: "moc" | "inventory" | "route" }>> = {
   30: {
-    "0xcafe35944e3195d59b4a354ea23d60a0445c083a": msg("1delta inventory"),
-    "0x5987a4afe1b680dac657506b69c56b06ffe86cd1": "1delta solver v3",
-    "0x48dbdc43507767bd51ec0af2cb9bfa5e35b332f1": "1delta solver v2",
+    "0xcafe35944e3195d59b4a354ea23d60a0445c083a": { name: msg("1delta inventory"), backing: "inventory" },
+    "0x5987a4afe1b680dac657506b69c56b06ffe86cd1": { name: "1delta solver v3", backing: "route" },
+    "0x48dbdc43507767bd51ec0af2cb9bfa5e35b332f1": { name: "1delta solver v2", backing: "route" },
     // RootstockInventorySolver (task 32): its fills carry a Money on Chain redeem or mint.
-    "0x8ebfd8ee6736b5797d77b1b5b22ebe7b668e2743": msg("1delta redeem solver (Money on Chain)"),
+    "0x8ebfd8ee6736b5797d77b1b5b22ebe7b668e2743": { name: msg("1delta redeem solver (Money on Chain)"), backing: "moc" },
   },
 };
 
 export function fillerName(chainId: number, solver: string): string {
   const s = solver.toLowerCase();
   const known = FILLERS[chainId]?.[s];
-  if (known) return t(known);
+  if (known) return t(known.name);
   return s ? `${s.slice(0, 6)}…${s.slice(-4)}` : t("unknown");
+}
+
+/**
+ * A fill's {@link Backing}. The redeem solver MINTS USDRIF when the maker sells RIF or buys
+ * USDRIF (beta-filler `RedeemFiller.kindOfPair`: rifIn / usdrifOut); every other pair it
+ * fills redeems the USDRIF (a fill whose order is gone, `?`, counts as a redemption).
+ */
+export function backingOf(chainId: number, f: Pick<DashFill, "solver" | "pay" | "recv">): Backing {
+  const b = FILLERS[chainId]?.[f.solver.toLowerCase()]?.backing;
+  if (!b) return "other";
+  if (b !== "moc") return b;
+  return f.pay === "RIF" || f.recv === "USDRIF" ? "mint" : "redemption";
+}
+
+const BACKING_LABEL: Record<Backing, string> = {
+  redemption: msg("Money on Chain redemption"),
+  mint: msg("Money on Chain mint"),
+  inventory: msg("1delta inventory"),
+  route: msg("DEX route"),
+  other: msg("other fillers"),
+};
+
+/** The row label of a {@link Backing}. */
+export function backingLabel(b: Backing): string {
+  return t(BACKING_LABEL[b]);
 }
 
 export interface Breakdown {
@@ -230,6 +262,11 @@ export interface DashStats {
   daily: { day: number; volume: number; turnover: number; fills: number }[];
   pairs: Breakdown[];
   fillers: Breakdown[];
+  /** Per {@link Backing}: `key` is its label. */
+  backings: Breakdown[];
+  /** The Money on Chain-backed fills, all time (`redemption` is the grant's redemption-backed figure). */
+  redemption: { fills: number; volume: number };
+  mint: { fills: number; volume: number };
 }
 
 const DAY = 86_400_000;
@@ -299,6 +336,8 @@ export function dashStats(
   const netted = nettedUsd(fills, group);
   const pairs = new Map<string, Breakdown>();
   const fillers = new Map<string, Breakdown>();
+  const backings = new Map<string, Breakdown>();
+  const moc = { redemption: { fills: 0, volume: 0 }, mint: { fills: 0, volume: 0 } };
   const makers = new Set<string>();
   const st = {
     volume: 0,
@@ -331,6 +370,12 @@ export function dashStats(
     }
     tally(pairs, `${group(f.pay)} → ${group(f.recv)}`, v, to);
     tally(fillers, fillerName(chainId, f.solver), v, to);
+    const b = backingOf(chainId, f);
+    tally(backings, backingLabel(b), v, to);
+    if (b === "redemption" || b === "mint") {
+      moc[b].fills++;
+      moc[b].volume += v;
+    }
   }
   const byVolume = (a: Breakdown, b: Breakdown) =>
     b.volume - a.volume || b.turnover - a.turnover || b.fills - a.fills;
@@ -341,5 +386,7 @@ export function dashStats(
     daily,
     pairs: [...pairs.values()].sort(byVolume),
     fillers: [...fillers.values()].sort(byVolume),
+    backings: [...backings.values()].sort(byVolume),
+    ...moc,
   };
 }

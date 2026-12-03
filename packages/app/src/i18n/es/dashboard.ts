@@ -40,11 +40,20 @@ export const dashboard: Record<string, string> = {
   "pair": "par",
   "By filler": "Por filler",
   "filler": "filler",
+  "By backing": "Por respaldo",
+  "paid out of": "pagada desde",
+  "Redemption-backed": "Respaldada por redención",
+  "{n} fills · mint-backed {mint}": "{n} ejecuciones · respaldada por emisión {mint}",
+  "{n} fills · Money on Chain": "{n} ejecuciones · Money on Chain",
+  "Redemption-backed fills are paid by the 1delta redeem solver, which redeems the USDRIF at Money on Chain in the same transaction; mint-backed fills mint it there instead.":
+    "Las ejecuciones respaldadas por redención las paga el solver de redención de 1delta, que redime los USDRIF en Money on Chain en la misma transacción; las respaldadas por emisión los emiten allí.",
 
   // lib/dashboard.ts
   "1delta inventory": "inventario de 1delta",
   "1delta redeem solver (Money on Chain)": "solver de redención de 1delta (Money on Chain)",
   "unknown": "desconocido",
+  "DEX route": "ruta por DEX",
+  "other fillers": "otros fillers",
 
   // hooks/useAllFills.ts
   "the orderbook is rate-limiting us; retrying shortly": "el libro de órdenes nos está limitando las solicitudes; reintentamos en breve",

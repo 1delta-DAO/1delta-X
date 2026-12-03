@@ -96,7 +96,8 @@ AGGREGATOR_SOLVER_LEGACY = "0x48dbdC43507767BD51ec0AF2cb9bfa5E35B332F1"
 # RIF/USDRIF pairs with a MoC redeem or mint in the fill tx when that beats the other routes.
 # This EOA is its operator and funder. Empty = strategy off. (Replaced the line
 # REDEEM_MIN_USDRIF = "1000", its code default, to stay under the 128-binding cap.)
-REDEEM_SOLVER = "0x8EbfD8ee6736B5797D77b1B5B22EBe7B668e2743"
+REDEEM_SOLVER = "0x4F3A17eaE5C9D0f5a8cdeB45365eDd00556DbA9A"
+REDEEM_SOLVER_VERSION = "2"     # replaces the default-valued USDRIF_RESERVE = "0" line (128-binding cap)
 # The NativeBalance view (task 30) — the SDK's chain-30 constant, pinned here too. The
 # route checks it against the solver's nativeDelivery() at start-up.
 NATIVE_BALANCE = "0xA45ec37619C9F9B2f9d54692d578D1b1246c854c"

@@ -5,6 +5,8 @@ import { useAllFills } from "../hooks/useAllFills";
 import { useTxHops } from "../hooks/useTxHops";
 import { t, useLang } from "../i18n";
 import {
+  backingLabel,
+  backingOf,
   dashStats,
   fillerName,
   toDashFill,
@@ -241,7 +243,7 @@ function RecentTable({
                         : "—"}
                     </td>
                     <td>{f.usd !== undefined ? usd(f.usd) : "—"}</td>
-                    <td>{fillerName(chainId, f.solver)}</td>
+                    <td title={backingLabel(backingOf(chainId, f))}>{fillerName(chainId, f.solver)}</td>
                     <td>
                       {href ? (
                         <a href={href} target="_blank" rel="noreferrer">
@@ -347,6 +349,15 @@ export function Dashboard({ chainId, usdOf }: DashboardProps) {
             sub={t("volume · {n} fills", { n: stats.fills24h })}
           />
           <Kpi
+            label={t("Redemption-backed")}
+            value={usd(stats.redemption.volume)}
+            sub={
+              stats.mint.fills > 0
+                ? t("{n} fills · mint-backed {mint}", { n: stats.redemption.fills, mint: usd(stats.mint.volume) })
+                : t("{n} fills · Money on Chain", { n: stats.redemption.fills })
+            }
+          />
+          <Kpi
             label={t("Makers")}
             value={String(stats.makers)}
             sub={t("distinct wallets")}
@@ -356,6 +367,9 @@ export function Dashboard({ chainId, usdOf }: DashboardProps) {
         <p className="dnote">
           {t(
             "Each fill is sized on the exactly-filled leg of its order (what a seller paid, what a buyer received) at today's USD price. Volume is the USD that really changed hands: opposite fills settled in the same transaction net (two matched orders count once). Turnover is every conversion that ran: each pool hop of a routed fill (a two-hop route counts about twice), and the fill itself when it needed no swap (filled from inventory).",
+          )}{" "}
+          {t(
+            "Redemption-backed fills are paid by the 1delta redeem solver, which redeems the USDRIF at Money on Chain in the same transaction; mint-backed fills mint it there instead.",
           )}
           {unsized > 0 &&
             ` ${
@@ -372,12 +386,20 @@ export function Dashboard({ chainId, usdOf }: DashboardProps) {
           rows={stats.pairs}
           total={stats.volume}
         />
-        <BreakdownTable
-          title={t("By filler")}
-          column={t("filler")}
-          rows={stats.fillers}
-          total={stats.volume}
-        />
+        <div className="dstack">
+          <BreakdownTable
+            title={t("By backing")}
+            column={t("paid out of")}
+            rows={stats.backings}
+            total={stats.volume}
+          />
+          <BreakdownTable
+            title={t("By filler")}
+            column={t("filler")}
+            rows={stats.fillers}
+            total={stats.volume}
+          />
+        </div>
       </div>
       <RecentTable chainId={chainId} fills={fills.slice(0, RECENT)} />
     </div>
