@@ -237,8 +237,12 @@ describe("redeem classification (zero RPC)", () => {
     const direct = (f: Address) => order(100n * E18, 99_600_000n, { timing: 1n << 104n, exclusiveFiller: f });
     expect(rd.classify(entry(direct(SOLVER)) as never).ok).toBe(true);
     expect(rd.classify(entry(direct(getAddress("0x5987A4AFE1b680DAC657506B69C56b06FFe86cD1"))) as never)).toMatchObject({ ok: false, pair: true });
-    // A gasless (permit-only) maker: the solver's `fill` cannot run the permit.
-    expect(rd.classify({ ...entry(order(100n * E18, 99_600_000n)), fillPermit: {} } as never)).toMatchObject({ ok: false, reason: expect.stringMatching(/permit/) });
+    // A gasless (permit-only) maker: taken (the EOA relays the permit first) only when it is the
+    // input token's permit to Settlement.
+    const permit = { token: USDRIF, spender: getAddress(cfg.settlement), value: 100n * E18, nonce: 0n, deadline: 2n ** 40n, v: 27, r: `0x${"11".repeat(32)}`, s: `0x${"22".repeat(32)}` };
+    expect(rd.classify({ ...entry(order(100n * E18, 99_600_000n)), fillPermit: permit } as never).ok).toBe(true);
+    expect(rd.classify({ ...entry(order(100n * E18, 99_600_000n)), fillPermit: { ...permit, spender: MAKER } } as never)).toMatchObject({ ok: false, reason: expect.stringMatching(/not for Settlement/) });
+    expect(rd.classify({ ...entry(order(100n * E18, 99_600_000n)), fillPermit: { ...permit, token: RIF } } as never)).toMatchObject({ ok: false, reason: expect.stringMatching(/not for the input token/) });
   });
 });
 
@@ -750,6 +754,36 @@ describe("the RIF float shared with the funder (the operator EOA)", () => {
     const d = decodeFunctionData({ abi: INVENTORY_SOLVER_ABI, data: w.sent[0]!.data });
     expect(d.functionName).toBe("executeFillSwapAndRedeem");
     expect((d.args as readonly unknown[])[5]).toBe(qFloor - 500n * E18);
+  });
+
+  it("a gasless (permit-funded) RIF buy: the EOA relays the permit first; its gas is subsidy, not a fill; the fill follows funded", async () => {
+    const permit = { token: USDRIF, spender: getAddress(cfg.settlement), value: 100n * E18, nonce: 0n, deadline: 2n ** 40n, v: 27, r: `0x${"11".repeat(32)}` as Hex, s: `0x${"22".repeat(32)}` as Hex };
+    const world = { funder: ACCOUNT.address, funderRif: 30_000n * E18, funderAllowance: 2n ** 255n, solverBal: { [RIF.toLowerCase()]: 500n * E18 }, preview: { received: 100n * E18, paid: qFloor } };
+    const { w, chain } = fakeChain(world);
+    const { rd } = strategy(chain);
+    const e = { ...entry(rifOrder(100n * E18, qFloor)), fillPermit: permit };
+    expect(await rd.consider(e as never)).toMatchObject({ status: "pending", reason: "permit relayed", final: true });
+    expect(w.sent[0]!.to.toLowerCase()).toBe(USDRIF.toLowerCase());
+    expect(w.sent[0]!.data.slice(0, 10)).toBe("0xd505accf"); // permit(owner, spender, value, deadline, v, r, s)
+    // Its receipt: the gas goes to the subsidy, no fill is counted.
+    const p = { hash: `0x${"ab".repeat(32)}`, nonce: 0, gasLimit: "1", gasPrice: "1", kind: "permit", strategy: "redeem", orderHash: e.orderHash, expiry: "0", sentAt: 0 } as PendingTx;
+    await rd.onResolved({ status: "success", pending: p, gasUsed: 50_000n, gasCostWei: 50_000n * GAS_PRICE, logs: [] } as Resolution);
+    expect(rd.state.fills ?? 0).toBe(0);
+    expect(rd.subsidySpentUsd6).toBeGreaterThan(0n);
+    // Mined: the next tick sees the order funded (no `fillPermit`) and fills it redemption-backed.
+    const next = fakeChain(world);
+    expect(await strategy(next.chain).rd.consider(entry(rifOrder(100n * E18, qFloor)) as never)).toMatchObject({ status: "pending" });
+    expect(decodeFunctionData({ abi: INVENTORY_SOLVER_ABI, data: next.w.sent[0]!.data }).functionName).toBe("executeFillSwapAndRedeem");
+  });
+
+  it("quotes a permit-funded ticket too, the relay's gas (SPOT_PERMIT_GAS) on top", async () => {
+    const { chain } = fakeChain({ funder: ACCOUNT.address, funderRif: 30_000n * E18, funderAllowance: 2n ** 255n });
+    const plain = await strategy(chain).rd.quote(100n * E18, GAS_PRICE, USDRIF, RIF);
+    const gasless = await strategy(chain).rd.quote(100n * E18, GAS_PRICE, USDRIF, RIF, true);
+    if (!plain.ok || !gasless.ok) throw new Error("no quote");
+    expect(gasless.candidate.gasUnits - plain.candidate.gasUnits).toBe(cfg.policy.spot.permitGas);
+    expect(gasless.candidate.permitGasUnits).toBe(cfg.policy.spot.permitGas);
+    expect(gasless.candidate.costOut).toBeGreaterThan(plain.candidate.costOut);
   });
 
   it("without the funder's approval the float is the solver's alone (USDRIF → RIF then goes swap-funded), and the reason names approve-solver-rif", async () => {

@@ -85,6 +85,11 @@ proceeds land in the contract, about 2.5 min later.
 | sells RIF for USD₮0 | USD₮0 | the contract's own USD₮0 | mint | No: only by spending ~2.8 % of the ticket in subsidy |
 | sells USDRIF or RIF for WRBTC | WRBTC | the contract's USD₮0, swapped | redeem / mint | As above; needs contract USD₮0 |
 
+**Gasless makers** (an order funded only by an ERC-2612 permit): the solver's fill cannot
+run the permit, so the EOA relays it in its own transaction first (as spot does, ~92k gas,
+charged to the subsidy) and the redemption-backed fill follows on the next block. Quotes for
+permit-funded tickets include that gas.
+
 Each MoC op's exec fee (~0.0000089 RBTC redeem, ~0.0000137 mint) is paid from the
 **contract's RBTC**; the fill entry points are not payable. `REDEMPTION_SUBSIDY_USD` (250)
 tops a redemption-backed quote up to the best other route's; for RIF buys it covers gas only.

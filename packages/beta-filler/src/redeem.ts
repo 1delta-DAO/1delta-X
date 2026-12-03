@@ -1,4 +1,4 @@
-import { isFillOnce, packOrder, type Order } from "@1delta-x/sdk";
+import { encodeErc2612Permit, isFillOnce, packOrder, type Erc2612Permit, type Order } from "@1delta-x/sdk";
 import { decodeEventLog, decodeFunctionResult, encodeFunctionData, erc20Abi, zeroAddress, type Address, type Hex } from "viem";
 
 import {
@@ -317,8 +317,11 @@ export class RedeemFiller {
       const ex = exclusivityFor(order, this.solver, BigInt(Math.floor(Date.now() / 1000)));
       if (ex.kind === "hard") return { ok: false, pair, reason: "inside another filler's hard exclusivity window" };
     }
-    // `fill` from the solver cannot run the maker's ERC-2612 permit.
-    if (entry.fillPermit) return { ok: false, pair, reason: "funded only by the maker's ERC-2612 permit (the solver's fill cannot carry it)" };
+    // The solver's `fill` cannot run the maker's ERC-2612 permit: the EOA relays it first
+    // ({@link relayPermit}), when it is the input token's permit to Settlement.
+    const permit = entry.fillPermit;
+    if (permit && lc(permit.spender) !== lc(this.cfg.settlement)) return { ok: false, pair, reason: "the maker's permit is not for Settlement" };
+    if (permit && lc(permit.token) !== lc(order.legsIn[0]!.token)) return { ok: false, pair, reason: "the maker's permit is not for the input token" };
     return { ok: true, pair };
   }
 
@@ -500,7 +503,58 @@ export class RedeemFiller {
               ? await this.planRifIn(entry, k, fillable, gasPrice)
               : await this.planUsdrifOut(entry, k, fillable, gasPrice);
     if (!("fn" in plan)) return plan;
+    // A gasless maker: every gate above passed, so relay the permit now; the fill itself
+    // follows on the next tick, when the order reads as funded (no `fillPermit` then).
+    if (entry.fillPermit) return this.relayPermit(entry, entry.fillPermit, gasPrice);
     return this.send(entry, plan, gasPrice);
+  }
+
+  /**
+   * Send the maker's ERC-2612 permit (`permit(maker, Settlement, …)`, public) from the EOA,
+   * as spot does (./spot.ts). Its gas is part of what redemption-backing costs: charged to
+   * the subsidy at the receipt ({@link onResolved}). Worst case (the maker moves the funds,
+   * or another filler takes the order after it): the permit's gas, ~$0.20.
+   */
+  private async relayPermit(entry: BookEntry, permit: Erc2612Permit, gasPrice: bigint): Promise<FillOutcome> {
+    const { cfg, chain } = this;
+    const { orderHash } = entry;
+    const order = entry.announce.order;
+    const data = encodeErc2612Permit(order.maker, permit);
+    const cost = await this.deps.rbtcToUsd6(gasPrice * cfg.policy.spot.permitGas);
+    if (cost === undefined) return this.fallback(orderHash, "cannot price gas in USD₮0");
+    if (cost > this.subsidyLeftUsd6()) return this.fallback(orderHash, `subsidy budget spent (the permit relay needs ${fmtUnits(cost, 6)})`);
+    if (cfg.dryRun) {
+      this.log(`[dry-run] [redeem] would relay the maker's permit for ${orderHash} (${permit.value} of ${permit.token})`);
+      return { orderHash, status: "dry-run", strategy: "redeem" };
+    }
+    let est: bigint;
+    try {
+      est = await chain.pub.estimateGas({ account: chain.me, to: permit.token, data, gasPrice });
+    } catch (e) {
+      // Spent (another relayer: the next tick reads the order as funded), expired or revoked.
+      return this.fallback(orderHash, `the maker's permit does not run: ${e instanceof Error ? e.message.split("\n")[0] : e}`);
+    }
+    const gas = (est * GAS_LIMIT_PCT + 99n) / 100n;
+    const r = await broadcast(chain, this.guard, {
+      to: permit.token,
+      data,
+      gas,
+      gasPrice,
+      kind: "permit",
+      strategy: "redeem",
+      orderHash,
+      expiry: order.expiry,
+      info: { note: `relay ${order.maker}'s permit of ${permit.value} ${permit.token} to Settlement for the redemption-backed fill of ${orderHash}` },
+    });
+    switch (r.kind) {
+      case "refused":
+        return this.fallback(orderHash, r.reason);
+      case "failed":
+        throw new Error(r.reason);
+      case "sent":
+        this.log(`→ [redeem] relayed the maker's permit for ${orderHash} tx ${r.tx} (gas limit ${gas}): the redemption-backed fill follows once it is mined`);
+        return { orderHash, status: "pending", reason: "permit relayed", tx: r.tx, strategy: "redeem", final: true };
+    }
   }
 
   /** Size a fill to `capPaid` of the pay token, or say why not. `paidFull` = the payout at `fillable`. */
@@ -997,6 +1051,12 @@ export class RedeemFiller {
     if (p.strategy !== "redeem" || res.status === "waiting" || res.status === "timeout") return;
     if (this.state.reserved?.[0] === p.hash) delete this.state.reserved;
     const gasWei = res.gasCostWei ?? 0n;
+    if (p.kind === "permit") {
+      // A relayed maker permit ({@link relayPermit}): its gas is redemption-backing cost, no fill.
+      this.addSubsidy((await this.deps.rbtcToUsd6(gasWei).catch(() => undefined)) ?? 0n);
+      this.persist();
+      return;
+    }
     const execFee = BigInt(p.info?.execFee ?? "0");
     if (res.status === "success") {
       // Swap-funded / RIF-float fills carry their USD cost and the USDRIF they redeemed.
@@ -1254,19 +1314,21 @@ export class RedeemFiller {
    * `costOut` = gas + exec fee; `subsidyRoomOut` = what the budget can add, so the quoter can
    * match the best other route ({@link Quoter}). Capped by the solver's capacity.
    */
-  async quote(amountIn: bigint, gasPrice: bigint, tokenIn: Address = this.cfg.tokens.usdrif, tokenOut: Address = this.cfg.tokens.usdt0): Promise<Verdict<{ candidate: PricedCandidate & { subsidyRoomOut: bigint } }>> {
+  async quote(amountIn: bigint, gasPrice: bigint, tokenIn: Address = this.cfg.tokens.usdrif, tokenOut: Address = this.cfg.tokens.usdt0, permit = false): Promise<Verdict<{ candidate: PricedCandidate & { subsidyRoomOut: bigint } }>> {
+    // A gasless maker: the EOA relays the permit in its own tx first ({@link relayPermit}), its gas on the fill's.
+    const extraGas = permit ? this.cfg.policy.spot.permitGas : 0n;
     const k = this.kindOfPair(tokenIn, tokenOut);
     if (!k) return { ok: false, reason: "redeem: not a redeemable pair" };
     if (k.kind === "rifOut") {
-      const v = await this.quoteRif(amountIn, gasPrice, k);
+      const v = await this.quoteRif(amountIn, gasPrice, extraGas, k);
       if (v.ok || k.via !== undefined) return v;
       // A USDRIF → RIF sell the float cannot cover: swap-funded, when RIF is listed.
       const sk = this.swapKind(tokenOut);
-      return sk && sk.kind === "swapOut" ? this.quoteSwap(amountIn, gasPrice, sk) : v;
+      return sk && sk.kind === "swapOut" ? this.quoteSwap(amountIn, gasPrice, extraGas, sk) : v;
     }
-    if (k.kind === "swapOut") return this.quoteSwap(amountIn, gasPrice, k);
-    if (k.kind === "rifIn") return this.quoteRifIn(amountIn, gasPrice, k);
-    if (k.kind === "usdrifOut") return this.quoteUsdrifOut(amountIn, gasPrice, k);
+    if (k.kind === "swapOut") return this.quoteSwap(amountIn, gasPrice, extraGas, k);
+    if (k.kind === "rifIn") return this.quoteRifIn(amountIn, gasPrice, extraGas, k);
+    if (k.kind === "usdrifOut") return this.quoteUsdrifOut(amountIn, gasPrice, extraGas, k);
     const [cap, room] = await Promise.all([this.capacity(), this.rifRoomUsd6()]);
     if (room && room.usd6 < this.rc.minFillUsd6) return { ok: false, reason: `redeem: RIF float at its target (${room.note})` };
     const capOut = [cap.bal, cap.maxFill, cap.window, ...(room ? [room.usd6] : [])].reduce((a, b) => (a < b ? a : b));
@@ -1276,13 +1338,13 @@ export class RedeemFiller {
     const blocker = await mocRedeemBlocker(this.chain, this.cfg, await rifForUsdrif(this.chain, this.cfg, amountIn));
     if (blocker) return { ok: false, reason: `redeem: ${blocker}` };
     const gasUnits = this.pricedGas(this.shape());
-    const costOut = await this.deps.rbtcToUsd6(gasPrice * gasUnits + cap.execFee);
+    const costOut = await this.deps.rbtcToUsd6(gasPrice * (gasUnits + extraGas) + cap.execFee);
     if (costOut === undefined) return { ok: false, reason: "redeem: cannot price gas" };
-    return { ok: true, candidate: { strategy: "redeem", delivery: "pull", grossOut: value, capOut, costOut, gasUnits, source: "redemption", subsidyRoomOut: this.subsidyLeftUsd6() } };
+    return { ok: true, candidate: { strategy: "redeem", delivery: "pull", grossOut: value, capOut, costOut, gasUnits: gasUnits + extraGas, ...(extraGas ? { permitGasUnits: extraGas } : {}), source: "redemption", subsidyRoomOut: this.subsidyLeftUsd6() } };
   }
 
   /** USDRIF → X: the redemption's value, bought as X on the swap's pool. */
-  private async quoteSwap(amountIn: bigint, gasPrice: bigint, k: Extract<RedeemKind, { kind: "swapOut" }>): Promise<Verdict<{ candidate: PricedCandidate & { subsidyRoomOut: bigint } }>> {
+  private async quoteSwap(amountIn: bigint, gasPrice: bigint, extraGas: bigint, k: Extract<RedeemKind, { kind: "swapOut" }>): Promise<Verdict<{ candidate: PricedCandidate & { subsidyRoomOut: bigint } }>> {
     const { cfg, chain, rc } = this;
     const value = (amountIn * (10_000n - MOC_FEE_BPS)) / 10_000n / 10n ** 12n;
     if (value < rc.minFillUsd6) return { ok: false, reason: "redeem: below REDEEM_MIN_FILL_USD" };
@@ -1294,16 +1356,16 @@ export class RedeemFiller {
     const grossOut = await quoteSingle(chain, cfg, cfg.tokens.usdt0, k.out, k.fee, value);
     if (grossOut === 0n) return { ok: false, reason: "redeem: the swap pool quotes nothing" };
     const gasUnits = this.pricedGas(this.shape(k.out), rc.swapGasEstimate);
-    const costUsd6 = await this.deps.rbtcToUsd6(gasPrice * gasUnits + cap.execFee);
+    const costUsd6 = await this.deps.rbtcToUsd6(gasPrice * (gasUnits + extraGas) + cap.execFee);
     if (costUsd6 === undefined) return { ok: false, reason: "redeem: cannot price gas" };
     // The swap's USD₮0 is what the caps bound (with its slippage allowance on top).
     const capUsd6 = ([cap.bal, cap.maxFill, cap.window, ...(room ? [room.usd6] : [])].reduce((a, b) => (a < b ? a : b)) * 10_000n) / (10_000n + rc.rifSlippageBps);
     const toOut = (usd6: bigint) => (usd6 * grossOut) / value;
-    return { ok: true, candidate: { strategy: "redeem", delivery: "pull", grossOut, capOut: toOut(capUsd6), costOut: toOut(costUsd6), gasUnits, source: "redemption", subsidyRoomOut: toOut(this.subsidyLeftUsd6()) } };
+    return { ok: true, candidate: { strategy: "redeem", delivery: "pull", grossOut, capOut: toOut(capUsd6), costOut: toOut(costUsd6), gasUnits: gasUnits + extraGas, ...(extraGas ? { permitGasUnits: extraGas } : {}), source: "redemption", subsidyRoomOut: toOut(this.subsidyLeftUsd6()) } };
   }
 
   /** → RIF from the float: the refill floor of the USDRIF the maker's token becomes. */
-  private async quoteRif(amountIn: bigint, gasPrice: bigint, k: Extract<RedeemKind, { kind: "rifOut" }>): Promise<Verdict<{ candidate: PricedCandidate & { subsidyRoomOut: bigint } }>> {
+  private async quoteRif(amountIn: bigint, gasPrice: bigint, extraGas: bigint, k: Extract<RedeemKind, { kind: "rifOut" }>): Promise<Verdict<{ candidate: PricedCandidate & { subsidyRoomOut: bigint } }>> {
     const { cfg, chain, rc } = this;
     const t = cfg.tokens;
     const rs = rc.rifSlippageBps;
@@ -1318,17 +1380,17 @@ export class RedeemFiller {
     const blocker = await mocRedeemBlocker(chain, cfg, grossOut);
     if (blocker) return { ok: false, reason: `redeem: ${blocker}` };
     const gasUnits = this.pricedGas(this.shape(t.rif, k.via === undefined ? t.usdrif : t.usdt0), rc.rifGasEstimate);
-    const costUsd6 = await this.deps.rbtcToUsd6(gasPrice * gasUnits + cap.execFee);
+    const costUsd6 = await this.deps.rbtcToUsd6(gasPrice * (gasUnits + extraGas) + cap.execFee);
     if (costUsd6 === undefined) return { ok: false, reason: "redeem: cannot price gas" };
     const toRif = (usd6: bigint) => (usd6 * 10n ** 12n * 10n ** 18n) / pACtp;
     const costOut = toRif(costUsd6);
     const left = toRif(this.subsidyLeftUsd6());
     // The fill may never pay more RIF than the refill: the subsidy covers the gas at most.
-    return { ok: true, candidate: { strategy: "redeem", delivery: "pull", grossOut, capOut, costOut, gasUnits, source: "redemption", subsidyRoomOut: left < costOut ? left : costOut } };
+    return { ok: true, candidate: { strategy: "redeem", delivery: "pull", grossOut, capOut, costOut, gasUnits: gasUnits + extraGas, ...(extraGas ? { permitGasUnits: extraGas } : {}), source: "redemption", subsidyRoomOut: left < costOut ? left : costOut } };
   }
 
   /** RIF → USD₮0 / X: the RIF's mint value, paid as USD₮0 or bought as X on its pool. */
-  private async quoteRifIn(amountIn: bigint, gasPrice: bigint, k: Extract<RedeemKind, { kind: "rifIn" }>): Promise<Verdict<{ candidate: PricedCandidate & { subsidyRoomOut: bigint } }>> {
+  private async quoteRifIn(amountIn: bigint, gasPrice: bigint, extraGas: bigint, k: Extract<RedeemKind, { kind: "rifIn" }>): Promise<Verdict<{ candidate: PricedCandidate & { subsidyRoomOut: bigint } }>> {
     const { cfg, chain, rc } = this;
     const t = cfg.tokens;
     const [cap, pACtp, blocker] = await Promise.all([this.capacity(t.usdt0, OPER_MINT_TP), mocPACtp(chain, cfg), mocMintBlocker(chain, cfg)]);
@@ -1339,16 +1401,16 @@ export class RedeemFiller {
     const grossOut = k.out ? await quoteSingle(chain, cfg, t.usdt0, k.out.token, k.out.fee, value) : value;
     if (grossOut === 0n) return { ok: false, reason: "redeem: the swap pool quotes nothing" };
     const gasUnits = this.pricedGas(this.shape(k.out?.token ?? t.usdt0, t.rif), k.out ? rc.swapGasEstimate : rc.mintGasEstimate);
-    const costUsd6 = await this.deps.rbtcToUsd6(gasPrice * gasUnits + cap.execFee);
+    const costUsd6 = await this.deps.rbtcToUsd6(gasPrice * (gasUnits + extraGas) + cap.execFee);
     if (costUsd6 === undefined) return { ok: false, reason: "redeem: cannot price gas" };
     const slip = k.out ? rc.rifSlippageBps : 0n;
     const capUsd6 = ([cap.bal, cap.maxFill, cap.window].reduce((a, b) => (a < b ? a : b)) * 10_000n) / (10_000n + slip);
     const toOut = (usd6: bigint) => (usd6 * grossOut) / value;
-    return { ok: true, candidate: { strategy: "redeem", delivery: "pull", grossOut, capOut: toOut(capUsd6), costOut: toOut(costUsd6), gasUnits, source: "mint", subsidyRoomOut: toOut(this.subsidyLeftUsd6()) } };
+    return { ok: true, candidate: { strategy: "redeem", delivery: "pull", grossOut, capOut: toOut(capUsd6), costOut: toOut(costUsd6), gasUnits: gasUnits + extraGas, ...(extraGas ? { permitGasUnits: extraGas } : {}), source: "mint", subsidyRoomOut: toOut(this.subsidyLeftUsd6()) } };
   }
 
   /** → USDRIF from the float: the refill floor of the RIF the maker's token becomes, minted. */
-  private async quoteUsdrifOut(amountIn: bigint, gasPrice: bigint, k: Extract<RedeemKind, { kind: "usdrifOut" }>): Promise<Verdict<{ candidate: PricedCandidate & { subsidyRoomOut: bigint } }>> {
+  private async quoteUsdrifOut(amountIn: bigint, gasPrice: bigint, extraGas: bigint, k: Extract<RedeemKind, { kind: "usdrifOut" }>): Promise<Verdict<{ candidate: PricedCandidate & { subsidyRoomOut: bigint } }>> {
     const { cfg, chain, rc } = this;
     const t = cfg.tokens;
     const rs = rc.rifSlippageBps;
@@ -1368,11 +1430,11 @@ export class RedeemFiller {
     const capOut = [cap.bal + fund.available, cap.maxFill, cap.window].reduce((a, b) => (a < b ? a : b));
     if (capOut < grossOut) return { ok: false, reason: `redeem: USDRIF float (solver + funder) / caps ${fmtUnits(capOut, 18)} below the ticket's ${fmtUnits(grossOut, 18)} USDRIF` };
     const gasUnits = this.pricedGas(this.shape(t.usdrif, k.via === undefined ? t.rif : t.usdt0), k.via === undefined ? rc.mintGasEstimate : rc.swapGasEstimate);
-    const costUsd6 = await this.deps.rbtcToUsd6(gasPrice * gasUnits + cap.execFee);
+    const costUsd6 = await this.deps.rbtcToUsd6(gasPrice * (gasUnits + extraGas) + cap.execFee);
     if (costUsd6 === undefined) return { ok: false, reason: "redeem: cannot price gas" };
     const costOut = costUsd6 * 10n ** 12n;
     const left = this.subsidyLeftUsd6() * 10n ** 12n;
     // As on the RIF buys: never more USDRIF than the refill; the subsidy covers the gas at most.
-    return { ok: true, candidate: { strategy: "redeem", delivery: "pull", grossOut, capOut, costOut, gasUnits, source: "mint", subsidyRoomOut: left < costOut ? left : costOut } };
+    return { ok: true, candidate: { strategy: "redeem", delivery: "pull", grossOut, capOut, costOut, gasUnits: gasUnits + extraGas, ...(extraGas ? { permitGasUnits: extraGas } : {}), source: "mint", subsidyRoomOut: left < costOut ? left : costOut } };
   }
 }

@@ -87,8 +87,8 @@ against this gate as of 2026-12-03:
 
 - B1/B2: contract RBTC still 0; USD₮0 not funded (USD₮0-paying paths off by choice).
 - B3: RIF and USDRIF approvals still 0.
-- A1: permit-funded tickets excluded. The fix (relay the permit from the EOA, as spot does)
-  is not built.
+- A1: permit-funded (gasless) tickets: the EOA now relays the maker's permit first, as spot
+  does, and the redemption-backed fill follows on the next block. Built, not pushed.
 - A3: `REDEEM_OVER_INVENTORY` (commit `0842c04`) lets redemptions win over our own spot
   inventory when they beat the DEX. Not pushed.
 - B5: `ALERT_MIN_RBTC` (0.001) sits above the usual RBTC top-up.
