@@ -632,6 +632,13 @@ export interface RedeemConfig {
    * the redemption must also match the inventory's price.
    */
   overInventory: boolean;
+  /**
+   * `REDEEM_SOLVER_VERSION` (default 1): 2 = `REDEEM_SOLVER` is the redeem solver v2
+   * (`RootstockRedeemSolver`, task 34): one `fill` entry, every payout drawn from this EOA
+   * and swept back, the maker's permit inside the fill, the exec fee sent with the tx, and
+   * a RIF buy paid in USD₮0 redeeming this EOA's USDRIF (no swap) while it holds enough.
+   */
+  v2: boolean;
 }
 
 /** `REDEEM_SWAP_OUT`: `token:fee` pairs (fee = the USD₮0/token Oku pool tier). */
@@ -667,6 +674,7 @@ function loadRedeem(env: Env): RedeemConfig | undefined {
     rifTarget: fixed(env, "REDEEM_RIF_TARGET", "0", 18),
     rifShareBps: bps(env, "REDEEM_RIF_SHARE_BPS", 0),
     overInventory: flag(env, "REDEEM_OVER_INVENTORY", true),
+    v2: rangeNum(env, "REDEEM_SOLVER_VERSION", 1, 1, 2) === 2,
   };
 }
 

@@ -9,7 +9,7 @@ import { decodeFunctionData, encodeAbiParameters, erc20Abi, encodeEventTopics, e
 import { privateKeyToAccount } from "viem/accounts";
 import { describe, expect, it } from "vitest";
 
-import { SWAP_ROUTER02_ABI, INVENTORY_SOLVER_ABI, walletMix } from "../src/chain";
+import { SWAP_ROUTER02_ABI, INVENTORY_SOLVER_ABI, REDEEM_V2_ABI, walletMix } from "../src/chain";
 import { loadConfig, ROOTSTOCK } from "../src/config";
 import { Engine } from "../src/engine";
 import { fillRoute } from "../src/fillRoute";
@@ -93,7 +93,10 @@ interface World {
   funderUsdrifAllowance?: bigint;
   usdrifMaxFill: bigint;
   usdrifWindow: { start: bigint; used: bigint; limit: bigint };
-  sent: Array<{ to: Address; data: Hex }>;
+  sent: Array<{ to: Address; data: Hex; value?: bigint }>;
+  /** The solver is v2 (`fill` returns `uint256[][]`); the funder's USD₮0. */
+  v2?: boolean;
+  funderUsdt0?: bigint;
 }
 
 /** A fake chain answering the solver, MoC and lens reads the strategy makes. */
@@ -130,7 +133,7 @@ function fakeChain(over: Partial<World> = {}) {
     estimateGas: async () => 450_000n,
     sendRawTransaction: async ({ serializedTransaction }: { serializedTransaction: Hex }) => {
       const t = parseTransaction(serializedTransaction);
-      w.sent.push({ to: t.to!, data: t.data! });
+      w.sent.push({ to: t.to!, data: t.data!, ...(t.value ? { value: t.value } : {}) });
       return keccak256(serializedTransaction);
     },
     readContract: async ({ functionName, address, args }: { functionName: string; address: string; args?: unknown[] }) => {
@@ -148,6 +151,7 @@ function fakeChain(over: Partial<World> = {}) {
           const who = String(args?.[0]).toLowerCase();
           if (who === w.funder.toLowerCase() && address.toLowerCase() === RIF.toLowerCase()) return w.funderRif;
           if (who === w.funder.toLowerCase() && address.toLowerCase() === USDRIF.toLowerCase()) return w.funderUsdrif;
+          if (who === w.funder.toLowerCase() && address.toLowerCase() === USD0.toLowerCase()) return w.funderUsdt0 ?? 0n;
           return who === SOLVER.toLowerCase() ? (w.solverBal[address.toLowerCase()] ?? 0n) : 0n;
         }
         case "funder":
@@ -184,7 +188,11 @@ function fakeChain(over: Partial<World> = {}) {
       throw new Error(`unexpected read ${functionName}`);
     },
     simulateContract: async ({ functionName }: { functionName: string }) => ({ result: [functionName === "quoteExactOutputSingle" ? w.quoteOut : w.quoteIn, 0n, 0, 0n] }),
-    call: async () => ({ data: encodeFunctionResult({ abi: INVENTORY_SOLVER_ABI, functionName: "executeFillAndRedeem", result: [[simPaid ?? w.preview.paid], 2678n] }) }),
+    call: async () => ({
+      data: w.v2
+        ? encodeFunctionResult({ abi: REDEEM_V2_ABI, functionName: "fill", result: [[[simPaid ?? w.preview.paid]], 2678n] })
+        : encodeFunctionResult({ abi: INVENTORY_SOLVER_ABI, functionName: "executeFillAndRedeem", result: [[simPaid ?? w.preview.paid], 2678n] }),
+    }),
   };
   return { w, chain: { pub, account: ACCOUNT, me: ACCOUNT.address, chainId: 30 } as never };
 }
@@ -221,6 +229,7 @@ describe("redeem config: REDEEM_SOLVER is the switch, every knob has a code defa
       rifTarget: 0n,
       rifShareBps: 0n,
       overInventory: true,
+      v2: false,
     });
     expect(loadConfig({ ...ENV, REDEEM_RIF_TARGET: "20000" }).redeem).toMatchObject({ rifTarget: 20_000n * E18 });
     expect(loadConfig({ ...ENV, REDEEM_SWAP_OUT: "", REDEEM_RIF_FILL: "0" }).redeem).toMatchObject({ swapOut: [], rifFill: false });
@@ -501,6 +510,60 @@ describe("Quoter: a USDRIF → USD₮0 ticket quotes the redemption at no less t
     const v = await quoter(true).quote({ ...req, delivery: "direct" });
     if (!v.ok) throw new Error(v.reason);
     expect(v.quote.strategy).toBe("route");
+  });
+});
+
+describe("v2 (REDEEM_SOLVER_VERSION=2, task 34): one fill entry, payouts from the EOA, the permit inside", () => {
+  const v2 = loadConfig({ ...ENV, REDEEM_SOLVER_VERSION: "2" });
+  const decode = (data: Hex) => decodeFunctionData({ abi: REDEEM_V2_ABI, data }) as unknown as { functionName: string; args: [Array<{ kind: number; draw: bigint; maxSpent: bigint; swap: { venue: Address } }>, Array<{ owner: Address }>, { kind: number; qTP: bigint; limit: bigint; draw: bigint }] };
+  const rifOrder = (inTok: Address, inAmt: bigint, rifOut: bigint) => order(inAmt, 0n, { legsIn: [{ token: inTok, start: inAmt, end: 0n }], legsOut: [{ token: RIF, start: rifOut, end: 0n, recipient: zeroAddress }] });
+  const world = { v2: true, funder: ACCOUNT.address, funderRif: 30_000n * E18, funderUsdrif: 1_000n * E18, funderUsdt0: 5_000_000_000n, funderAllowance: 2n ** 255n };
+
+  it("a RIF buy paid in USD₮0 with USDRIF in the EOA: no swap; the RIF and the EOA's USDRIF drawn; the exec fee sent with the tx", async () => {
+    const { w, chain } = fakeChain({ ...world, preview: { received: 100_000_000n, paid: 2_000n * E18 }, quoteIn: 100_400_000_000_000_000_000n });
+    expect(await strategy(chain, {}, 0n, v2).rd.consider(entry(rifOrder(USD0, 100_000_000n, 2_000n * E18)) as never)).toMatchObject({ status: "pending" });
+    const d = decode(w.sent[0]!.data);
+    expect(d.functionName).toBe("fill");
+    const [fills, permits, op] = d.args;
+    expect(fills[0]).toMatchObject({ kind: 0, draw: 2_000n * E18, maxSpent: 2_000n * E18 });
+    expect(permits).toHaveLength(0);
+    expect(op.kind).toBe(1);
+    expect(op.draw).toBe(op.qTP); // the EOA's USDRIF is what is redeemed
+    expect(op.limit).toBeGreaterThanOrEqual(2_000n * E18); // qACmin covers the RIF paid
+    expect(w.sent[0]!.value).toBe(EXEC_FEE);
+  });
+
+  it("not enough USDRIF in the EOA: the maker's USD₮0 is swapped in the fill (kind 2), as v1", async () => {
+    const { w, chain } = fakeChain({ ...world, funderUsdrif: 1n * E18, preview: { received: 100_000_000n, paid: 2_000n * E18 }, quoteIn: 100_400_000_000_000_000_000n });
+    await strategy(chain, {}, 0n, v2).rd.consider(entry(rifOrder(USD0, 100_000_000n, 2_000n * E18)) as never);
+    const [fills, , op] = decode(w.sent[0]!.data).args;
+    expect(fills[0]!.kind).toBe(2);
+    expect(getAddress(fills[0]!.swap.venue)).toBe(getAddress(ROOTSTOCK.swapRouter));
+    expect(op).toMatchObject({ kind: 1, draw: 0n });
+  });
+
+  it("a gasless maker: the permit goes INTO the fill (no relay tx)", async () => {
+    const permit = { token: USD0, spender: getAddress(v2.settlement), value: 100_000_000n, nonce: 0n, deadline: 2n ** 40n, v: 27, r: `0x${"11".repeat(32)}` as Hex, s: `0x${"22".repeat(32)}` as Hex };
+    const { w, chain } = fakeChain({ ...world, preview: { received: 100_000_000n, paid: 2_000n * E18 }, quoteIn: 100_400_000_000_000_000_000n });
+    const e = { ...entry(rifOrder(USD0, 100_000_000n, 2_000n * E18)), fillPermit: permit };
+    expect(await strategy(chain, {}, 0n, v2).rd.consider(e as never)).toMatchObject({ status: "pending" });
+    expect(w.sent).toHaveLength(1);
+    expect(getAddress(w.sent[0]!.to)).toBe(SOLVER);
+    const [, permits] = decode(w.sent[0]!.data).args;
+    expect(getAddress(permits[0]!.owner)).toBe(getAddress(e.announce.order.maker));
+  });
+
+  it("a USDRIF sell: USD₮0 drawn from the EOA, the maker's USDRIF redeemed in the fill", async () => {
+    const { w, chain } = fakeChain({ ...world, preview: { received: 100n * E18, paid: 99_600_000n } });
+    expect(await strategy(chain, {}, 99_750_000n, v2).rd.consider(entry(order(100n * E18, 99_600_000n)) as never)).toMatchObject({ status: "pending" });
+    const [fills, , op] = decode(w.sent[0]!.data).args;
+    expect(fills[0]).toMatchObject({ kind: 0, draw: 99_600_000n });
+    expect(op).toMatchObject({ kind: 1, qTP: 2n ** 256n - 1n, draw: 0n });
+  });
+
+  it("the band counts the RIF its queued redemptions will deliver", () => {
+    const { rd } = strategy(fakeChain(world).chain, { ops: [{ opId: "1", tx: "0x", qTP: "1", qACmin: (500n * E18).toString(), at: 0 }, { opId: "2", tx: "0x", qTP: "1", qACmin: "7", at: 0, mint: true }] }, 0n, v2);
+    expect(rd.pendingRedemptionRif()).toBe(500n * E18);
   });
 });
 

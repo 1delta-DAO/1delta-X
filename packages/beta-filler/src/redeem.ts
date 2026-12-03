@@ -17,6 +17,7 @@ import {
   rifForUsdrif,
   SWAP_ROUTER02_ABI,
   INVENTORY_SOLVER_ABI,
+  REDEEM_V2_ABI,
   type Chain,
 } from "./chain";
 import { MOC_FEE_BPS, type Config, type RedeemConfig } from "./config";
@@ -142,7 +143,16 @@ interface FillPlan {
   shape: string;
   tag: string;
   execFee: bigint;
+  /** v2: `msg.value` (the exec fee: v2 keeps no RBTC float). */
+  value?: bigint;
 }
+
+/** v2's swap leg / one fill / the MoC op, as `RootstockRedeemSolver.fill` takes them. */
+type V2Swap = { venue: Address; tokenIn: Address; amountIn: bigint; data: Hex };
+type V2Fill = { kind: 0 | 1 | 2; draw: bigint; swap?: V2Swap };
+type V2Op = { kind: 1 | 2; qTP: bigint; limit: bigint; draw: bigint };
+const NO_SWAP: V2Swap = { venue: zeroAddress, tokenIn: zeroAddress, amountIn: 0n, data: "0x" };
+const MAX = 2n ** 256n - 1n;
 
 /** The strategy's durable state (in {@link FillerState.redeem}). Amounts are decimal strings. */
 export interface RedeemState {
@@ -214,6 +224,11 @@ export class RedeemFiller {
   /** The last "not redemption-backed" reason per order (bounded), for the fill that follows. */
   private readonly fallbacks = new Map<string, string>();
   private readonly logged = new Map<string, string>();
+  /** v2: the RIF its queued redemptions will deliver (chain.ts `setPendingSolverRif`). */
+  pendingRedemptionRif(): bigint {
+    return (this.state.ops ?? []).reduce((a, o) => (o.mint ? a : a + BigInt(o.qACmin)), 0n);
+  }
+
   /** The last {@link readFloats}. */
   floats?: SolverFloats;
   private opsCheckedAt = 0;
@@ -396,7 +411,21 @@ export class RedeemFiller {
       chain.pub.readContract({ address: cfg.moc.queue, abi: MOC_QUEUE_ABI, functionName: "getExecFee", args: [oper] }),
     ]);
     const [start, used, limit] = budget as readonly [bigint, bigint, bigint];
-    return { bal, rbtc, maxFill, window: RedeemFiller.windowLeft({ start, used, limit }, BigInt(Math.floor(Date.now() / 1000))), execFee };
+    const window = RedeemFiller.windowLeft({ start, used, limit }, BigInt(Math.floor(Date.now() / 1000)));
+    if (this.rc.v2) {
+      // v2 keeps nothing: every payout is drawn from this EOA, and the exec fee is its RBTC.
+      const [fund, own] = await Promise.all([this.funderAvailable(token), chain.pub.getBalance({ address: chain.me })]);
+      return { bal: fund.available, rbtc: own, maxFill, window, execFee };
+    }
+    return { bal, rbtc, maxFill, window, execFee };
+  }
+
+  /** v2 calldata: one fill (the maker's permit inside it) and the MoC op. */
+  private v2Data(entry: BookEntry, fillAmount: bigint, paid: bigint, f: V2Fill, op: V2Op): Hex {
+    const p = entry.fillPermit;
+    const permits = p ? [{ token: p.token, owner: entry.announce.order.maker, value: p.value, deadline: p.deadline, v: p.v, r: p.r, s: p.s }] : [];
+    const fill = { order: packOrder(entry.announce.order) as never, sig: entry.announce.sig, fillAmountIn: fillAmount, maxSpent: paid, kind: f.kind, draw: f.draw, swap: f.swap ?? NO_SWAP };
+    return encodeFunctionData({ abi: REDEEM_V2_ABI, functionName: "fill", args: [[fill], permits, op] });
   }
 
   /** The gas a redeem fill is priced at: the learned estimate for the shape, else `base` (REDEEM_GAS_ESTIMATE), × r. */
@@ -448,7 +477,7 @@ export class RedeemFiller {
     const funder = (await chain.pub.readContract({ address: this.solver, abi: INVENTORY_SOLVER_ABI, functionName: "funder" })) as Address;
     const [rif, owed] = await Promise.all([
       balanceOf(chain, cfg.tokens.rif, this.solver),
-      lc(funder) === lc(zeroAddress) ? Promise.resolve(0n) : (chain.pub.readContract({ address: this.solver, abi: INVENTORY_SOLVER_ABI, functionName: "owedToFunder", args: [funder, cfg.tokens.rif] }) as Promise<bigint>),
+      lc(funder) === lc(zeroAddress) || this.rc.v2 ? Promise.resolve(0n) : (chain.pub.readContract({ address: this.solver, abi: INVENTORY_SOLVER_ABI, functionName: "owedToFunder", args: [funder, cfg.tokens.rif] }) as Promise<bigint>),
     ]);
     const pending = (this.state.ops ?? []).reduce((a, o) => (o.mint ? a : a + BigInt(o.qACmin)), 0n);
     const gross = rif + pending;
@@ -505,7 +534,7 @@ export class RedeemFiller {
     if (!("fn" in plan)) return plan;
     // A gasless maker: every gate above passed, so relay the permit now; the fill itself
     // follows on the next tick, when the order reads as funded (no `fillPermit` then).
-    if (entry.fillPermit) return this.relayPermit(entry, entry.fillPermit, gasPrice);
+    if (entry.fillPermit && !this.rc.v2) return this.relayPermit(entry, entry.fillPermit, gasPrice);
     return this.send(entry, plan, gasPrice);
   }
 
@@ -611,9 +640,11 @@ export class RedeemFiller {
 
     // 5. qACmin at MoC's EXECUTION price, less its fee and the slippage allowance.
     const qACmin = RedeemFiller.floorRif(rifOut, rc.slippageBps);
-    const data = encodeFunctionData({ abi: INVENTORY_SOLVER_ABI, functionName: "executeFillAndRedeem", args: [packOrder(order) as never, entry.announce.sig, fillAmount, paid, qACmin] });
+    const data = this.rc.v2
+      ? this.v2Data(entry, fillAmount, paid, { kind: 0, draw: paid }, { kind: 1, qTP: MAX, limit: qACmin, draw: 0n })
+      : encodeFunctionData({ abi: INVENTORY_SOLVER_ABI, functionName: "executeFillAndRedeem", args: [packOrder(order) as never, entry.announce.sig, fillAmount, paid, qACmin] });
     const tag = `redeem ${orderHash} pay ${fmtUnits(paid, 6)} USD₮0 for ${fmtUnits(received, 18)} USDRIF → redeemTP ≥${fmtUnits(qACmin, 18)} RIF (alt ${alt !== undefined ? fmtUnits(alt, 6) : "none"})${this.premium(order)}`;
-    return { fn: "executeFillAndRedeem", data, fillAmount, paid, payToken: t.usdt0, received, recvToken: t.usdrif, spendUsd6: paid, spendScales: true, redeemedUsdrif: received, qACmin, shape, tag, execFee: cap.execFee };
+    return { fn: "executeFillAndRedeem", data, fillAmount, paid, payToken: t.usdt0, received, recvToken: t.usdrif, spendUsd6: paid, spendScales: true, redeemedUsdrif: received, qACmin, shape, tag, execFee: cap.execFee, ...this.v2Value(cap.execFee) };
   }
 
   /**
@@ -687,9 +718,11 @@ export class RedeemFiller {
         args: [{ tokenIn: t.usdt0, tokenOut: k.out, fee: k.fee, recipient: this.solver, amountOut: paid, amountInMaximum: maxIn, sqrtPriceLimitX96: 0n }],
       }),
     };
-    const data = encodeFunctionData({ abi: INVENTORY_SOLVER_ABI, functionName: "executeSwapFillAndRedeem", args: [packOrder(order) as never, entry.announce.sig, fillAmount, paid, qACmin, swap] });
+    const data = this.rc.v2
+      ? this.v2Data(entry, fillAmount, paid, { kind: 1, draw: maxIn, swap }, { kind: 1, qTP: MAX, limit: qACmin, draw: 0n })
+      : encodeFunctionData({ abi: INVENTORY_SOLVER_ABI, functionName: "executeSwapFillAndRedeem", args: [packOrder(order) as never, entry.announce.sig, fillAmount, paid, qACmin, swap] });
     const tag = `redeem ${orderHash} pay ${paid} of ${k.out} (bought for ≤${fmtUnits(maxIn, 6)} USD₮0, pool ${k.fee}) for ${fmtUnits(received, 18)} USDRIF → redeemTP ≥${fmtUnits(qACmin, 18)} RIF (alt ${alt ?? "none"})${this.premium(order)}`;
-    return { fn: "executeSwapFillAndRedeem", data, fillAmount, paid, payToken: k.out, received, recvToken: t.usdrif, spendUsd6: usdt0In, spendScales: false, redeemedUsdrif: received, qACmin, shape, tag, execFee: cap.execFee };
+    return { fn: "executeSwapFillAndRedeem", data, fillAmount, paid, payToken: k.out, received, recvToken: t.usdrif, spendUsd6: usdt0In, spendScales: false, redeemedUsdrif: received, qACmin, shape, tag, execFee: cap.execFee, ...this.v2Value(cap.execFee) };
   }
 
   /**
@@ -710,7 +743,7 @@ export class RedeemFiller {
     const [cap, fund] = await Promise.all([this.capacity(t.rif), this.funderRif()]);
     let pv = await previewFill(chain, cfg.lens, order, fillable, this.solver, gasPrice);
     const paidFull = pv.paid[0] ?? 0n;
-    const capPaid = [cap.bal + fund.available, cap.maxFill, cap.window].reduce((a, b) => (a < b ? a : b));
+    const capPaid = [cap.bal + (this.rc.v2 ? 0n : fund.available), cap.maxFill, cap.window].reduce((a, b) => (a < b ? a : b));
     if (paidFull > capPaid && k.via === undefined) {
       const sk = this.swapKind(t.rif);
       if (sk && sk.kind === "swapOut") return this.planSwap(entry, sk, fillable, gasPrice);
@@ -762,11 +795,29 @@ export class RedeemFiller {
             }),
           };
     // The shortfall the solver's own RIF leaves, drawn from the funder in the fill tx.
-    const fromFunder = paid > cap.bal ? paid - cap.bal : 0n;
-    const data = encodeFunctionData({ abi: INVENTORY_SOLVER_ABI, functionName: "executeFillSwapAndRedeem", args: [packOrder(order) as never, entry.announce.sig, fillAmount, paid, qACmin, fromFunder, swap] });
-    const how = k.via === undefined ? `${fmtUnits(received, 18)} USDRIF` : `${fmtUnits(received, 6)} USD₮0 → ≥${fmtUnits(minUsdrif, 18)} USDRIF`;
+    const fromFunder = this.rc.v2 ? paid : paid > cap.bal ? paid - cap.bal : 0n;
+    let data: Hex;
+    let how = k.via === undefined ? `${fmtUnits(received, 18)} USDRIF` : `${fmtUnits(received, 6)} USD₮0 → ≥${fmtUnits(minUsdrif, 18)} USDRIF`;
+    if (!this.rc.v2) {
+      data = encodeFunctionData({ abi: INVENTORY_SOLVER_ABI, functionName: "executeFillSwapAndRedeem", args: [packOrder(order) as never, entry.announce.sig, fillAmount, paid, qACmin, fromFunder, swap] });
+    } else if (k.via === undefined) {
+      // The maker's USDRIF is what the fill redeems.
+      data = this.v2Data(entry, fillAmount, paid, { kind: 0, draw: paid }, { kind: 1, qTP: MAX, limit: qACmin, draw: 0n });
+    } else {
+      // v2 values the maker's USD₮0 at par against the RIF at MoC's price: never pay more.
+      if ((paid * pACtp) / 10n ** 18n > received * 10n ** 12n) return this.fallback(orderHash, `the order asks ${fmtUnits(paid, 18)} RIF, worth more than its ${fmtUnits(received, 6)} USD₮0 at MoC's price`, true);
+      const usdrif = await this.funderAvailable(t.usdrif);
+      if (usdrif.available >= minUsdrif) {
+        // No swap: the maker's USD₮0 goes to inventory and this EOA's USDRIF is redeemed.
+        data = this.v2Data(entry, fillAmount, paid, { kind: 0, draw: paid }, { kind: 1, qTP: minUsdrif, limit: qACmin, draw: minUsdrif });
+        how = `${fmtUnits(received, 6)} USD₮0 (kept; ${fmtUnits(minUsdrif, 18)} USDRIF of the EOA redeemed)`;
+      } else {
+        // Not enough USDRIF in the EOA: swap the maker's USD₮0 in the fill, as v1 does.
+        data = this.v2Data(entry, fillAmount, paid, { kind: 2, draw: paid, swap }, { kind: 1, qTP: MAX, limit: qACmin, draw: 0n });
+      }
+    }
     const tag = `redeem ${orderHash} pay ${fmtUnits(paid, 18)} RIF from the float${fromFunder ? ` (${fmtUnits(fromFunder, 18)} drawn from the funder)` : ""} for ${how} → redeemTP ≥${fmtUnits(qACmin, 18)} RIF${this.premium(order)}`;
-    return { fn: "executeFillSwapAndRedeem", data, fillAmount, paid, payToken: t.rif, received, recvToken: payIn, spendUsd6, spendScales: true, redeemedUsdrif: swapped, qACmin, shape, tag, execFee: cap.execFee };
+    return { fn: "executeFillSwapAndRedeem", data, fillAmount, paid, payToken: t.rif, received, recvToken: payIn, spendUsd6, spendScales: true, redeemedUsdrif: swapped, qACmin, shape, tag, execFee: cap.execFee, ...this.v2Value(cap.execFee) };
   }
 
   /**
@@ -854,14 +905,18 @@ export class RedeemFiller {
         }),
       };
       fn = "executeSwapFillAndMint";
-      data = encodeFunctionData({ abi: INVENTORY_SOLVER_ABI, functionName: fn, args: [packOrder(order) as never, sig, fillAmount, paid, qTP, swap] });
+      data = this.rc.v2
+        ? this.v2Data(entry, fillAmount, paid, { kind: 1, draw: cost.max, swap }, { kind: 2, qTP, limit: MAX, draw: 0n })
+        : encodeFunctionData({ abi: INVENTORY_SOLVER_ABI, functionName: fn, args: [packOrder(order) as never, sig, fillAmount, paid, qTP, swap] });
     } else {
       fn = "executeFillAndMint";
-      data = encodeFunctionData({ abi: INVENTORY_SOLVER_ABI, functionName: fn, args: [packOrder(order) as never, sig, fillAmount, paid, qTP] });
+      data = this.rc.v2
+        ? this.v2Data(entry, fillAmount, paid, { kind: 0, draw: paid }, { kind: 2, qTP, limit: MAX, draw: 0n })
+        : encodeFunctionData({ abi: INVENTORY_SOLVER_ABI, functionName: fn, args: [packOrder(order) as never, sig, fillAmount, paid, qTP] });
     }
     const how = out ? `${paid} of ${out.token} (bought for ≤${fmtUnits(cost.max, 6)} USD₮0, pool ${out.fee})` : `${fmtUnits(paid, 6)} USD₮0`;
     const tag = `mint ${orderHash} pay ${how} for ${fmtUnits(received, 18)} RIF → mintTP ${fmtUnits(qTP, 18)} USDRIF (alt ${alt ?? "none"})${this.premium(order)}`;
-    return { fn, data, fillAmount, paid, payToken, received, recvToken: t.rif, spendUsd6: cost.quoted, spendScales: !out, redeemedUsdrif: valueUsdrif, qACmin: 0n, qTP, shape, tag, execFee: cap.execFee };
+    return { fn, data, fillAmount, paid, payToken, received, recvToken: t.rif, spendUsd6: cost.quoted, spendScales: !out, redeemedUsdrif: valueUsdrif, qACmin: 0n, qTP, shape, tag, execFee: cap.execFee, ...this.v2Value(cap.execFee) };
   }
 
   /**
@@ -881,7 +936,7 @@ export class RedeemFiller {
     const [cap, fund] = await Promise.all([this.capacity(t.usdrif, OPER_MINT_TP), this.funderAvailable(t.usdrif)]);
     let pv = await previewFill(chain, cfg.lens, order, fillable, this.solver, gasPrice);
     const paidFull = pv.paid[0] ?? 0n;
-    const capPaid = [cap.bal + fund.available, cap.maxFill, cap.window].reduce((a, b) => (a < b ? a : b));
+    const capPaid = [cap.bal + (this.rc.v2 ? 0n : fund.available), cap.maxFill, cap.window].reduce((a, b) => (a < b ? a : b));
     const sized = this.sizeFill(orderHash, order, fillable, paidFull, capPaid, `USDRIF float ${fmtUnits(cap.bal, 18)} + ${fmtUnits(fund.available, 18)} from the funder${fund.note ? ` (${fund.note})` : ""}, per-fill cap ${fmtUnits(cap.maxFill, 18)}, window left ${fmtUnits(cap.window, 18)} USDRIF`, cap.maxFill);
     if (typeof sized !== "bigint") return sized;
     const fillAmount = sized;
@@ -928,13 +983,15 @@ export class RedeemFiller {
               args: [{ tokenIn: t.usdt0, tokenOut: t.rif, fee: k.via, recipient: this.solver, amountIn: received, amountOutMinimum: minRif, sqrtPriceLimitX96: 0n }],
             }),
           };
-    const fromFunder = paid > cap.bal ? paid - cap.bal : 0n;
+    const fromFunder = this.rc.v2 ? paid : paid > cap.bal ? paid - cap.bal : 0n;
     // qTP = the payout: the float comes back whole, and MoC refunds the margin as RIF.
     const qTP = paid;
-    const data = encodeFunctionData({ abi: INVENTORY_SOLVER_ABI, functionName: "executeFillSwapAndMint", args: [packOrder(order) as never, entry.announce.sig, fillAmount, paid, qTP, fromFunder, swap] });
+    const data = this.rc.v2
+      ? this.v2Data(entry, fillAmount, paid, k.via === undefined ? { kind: 0, draw: paid } : { kind: 2, draw: paid, swap }, { kind: 2, qTP, limit: MAX, draw: 0n })
+      : encodeFunctionData({ abi: INVENTORY_SOLVER_ABI, functionName: "executeFillSwapAndMint", args: [packOrder(order) as never, entry.announce.sig, fillAmount, paid, qTP, fromFunder, swap] });
     const how = k.via === undefined ? `${fmtUnits(received, 18)} RIF` : `${fmtUnits(received, 6)} USD₮0 → ≥${fmtUnits(minRif, 18)} RIF`;
     const tag = `mint ${orderHash} pay ${fmtUnits(paid, 18)} USDRIF from the float${fromFunder ? ` (${fmtUnits(fromFunder, 18)} drawn from the funder)` : ""} for ${how} → mintTP ${fmtUnits(qTP, 18)} USDRIF${this.premium(order)}`;
-    return { fn: "executeFillSwapAndMint", data, fillAmount, paid, payToken: t.usdrif, received, recvToken: payIn, spendUsd6, spendScales: true, redeemedUsdrif: valueUsdrif, qACmin: 0n, qTP, shape, tag, execFee: cap.execFee };
+    return { fn: "executeFillSwapAndMint", data, fillAmount, paid, payToken: t.usdrif, received, recvToken: payIn, spendUsd6, spendScales: true, redeemedUsdrif: valueUsdrif, qACmin: 0n, qTP, shape, tag, execFee: cap.execFee, ...this.v2Value(cap.execFee) };
   }
 
   /** The pre-simulation subsidy check, or `undefined` when it fits. */
@@ -944,6 +1001,11 @@ export class RedeemFiller {
     const preSubsidy = RedeemFiller.subsidyOf(spendUsd6, redeemedUsdrif, preCost);
     if (preSubsidy > this.subsidyLeftUsd6()) return this.fallback(orderHash, `subsidy budget spent (${fmtUnits(this.subsidySpentUsd6, 6)} of ${fmtUnits(this.rc.subsidyUsd6, 6)} USD; this fill needs ${fmtUnits(preSubsidy, 6)})`);
     return undefined;
+  }
+
+  /** v2 sends the exec fee with the fill (`msg.value`); v1 pays it from its own float. */
+  private v2Value(execFee: bigint): { value?: bigint } {
+    return this.rc.v2 ? { value: execFee } : {};
   }
 
   private premium(order: Order): string {
@@ -961,10 +1023,15 @@ export class RedeemFiller {
     // 6. Simulate the exact calldata from the operator.
     let simPaid = plan.paid;
     try {
-      const sim = await chain.pub.call({ account: chain.me, to: this.solver, data });
+      const sim = await chain.pub.call({ account: chain.me, to: this.solver, data, ...(plan.value ? { value: plan.value } : {}) });
       if (!sim.data) throw new Error("simulation returned no data");
-      const [paidArr] = decodeFunctionResult({ abi: INVENTORY_SOLVER_ABI, functionName: plan.fn, data: sim.data }) as readonly [readonly bigint[], bigint];
-      simPaid = paidArr[0] ?? 0n;
+      if (this.rc.v2) {
+        const [paidAll] = decodeFunctionResult({ abi: REDEEM_V2_ABI, functionName: "fill", data: sim.data }) as readonly [readonly (readonly bigint[])[], bigint];
+        simPaid = paidAll[0]?.[0] ?? 0n;
+      } else {
+        const [paidArr] = decodeFunctionResult({ abi: INVENTORY_SOLVER_ABI, functionName: plan.fn, data: sim.data }) as readonly [readonly bigint[], bigint];
+        simPaid = paidArr[0] ?? 0n;
+      }
     } catch (e) {
       if (!cfg.dryRun) throw e;
       this.log(`[dry-run] [redeem] simulation reverted (operator not set?): ${e instanceof Error ? e.message.split("\n")[0] : e}`);
@@ -979,7 +1046,7 @@ export class RedeemFiller {
     const spend = plan.spendScales && plan.paid > 0n ? (plan.spendUsd6 * simPaid) / plan.paid : plan.spendUsd6;
 
     // 7. Gas limit = estimate × 1.25 within the shared budget; the subsidy re-checked at the estimate × r.
-    const est = await chain.pub.estimateGas({ account: chain.me, to: this.solver, data, gasPrice });
+    const est = await chain.pub.estimateGas({ account: chain.me, to: this.solver, data, gasPrice, ...(plan.value ? { value: plan.value } : {}) });
     const gas = (est * GAS_LIMIT_PCT + 99n) / 100n;
     const room = this.guard.gasRoom(gas * gasPrice, Date.now());
     if (room) return this.fallback(orderHash, room);
@@ -993,6 +1060,7 @@ export class RedeemFiller {
     const r = await broadcast(chain, this.guard, {
       to: this.solver,
       data,
+      ...(plan.value ? { value: plan.value } : {}),
       gas,
       gasPrice,
       kind: "fill",
@@ -1235,6 +1303,15 @@ export class RedeemFiller {
    */
   async funderReturnCall(): Promise<{ to: Address; data: Hex; token: Address; amount: bigint } | undefined> {
     const { cfg, chain } = this;
+    if (this.rc.v2) {
+      // v2: whatever its executed MoC ops left on the solver goes back in one sweep.
+      const tokens = [cfg.tokens.rif, cfg.tokens.usdrif, cfg.tokens.usdt0];
+      const [bals, pACtp] = await Promise.all([Promise.all(tokens.map((tk) => balanceOf(chain, tk, this.solver))), mocPACtp(chain, cfg)]);
+      const usd18 = (bals[0]! * pACtp) / 10n ** 18n + bals[1]! + bals[2]! * 10n ** 12n;
+      if (usd18 < this.rc.minFillUsd6 * 10n ** 12n) return undefined;
+      const data = encodeFunctionData({ abi: REDEEM_V2_ABI, functionName: "sweepToFunder", args: [tokens] });
+      return { to: this.solver, data, token: cfg.tokens.rif, amount: bals[0]! };
+    }
     const funder = (await chain.pub.readContract({ address: this.solver, abi: INVENTORY_SOLVER_ABI, functionName: "funder" })) as Address;
     if (lc(funder) !== lc(chain.me)) return undefined;
     for (const token of [cfg.tokens.rif, cfg.tokens.usdrif]) {
@@ -1261,6 +1338,11 @@ export class RedeemFiller {
    */
   async withdrawRifCall(): Promise<{ to: Address; data: Hex; amount: bigint; owner: Address; sendable: boolean }> {
     const { cfg, chain } = this;
+    if (this.rc.v2) {
+      const amount = await balanceOf(chain, cfg.tokens.rif, this.solver);
+      const data = encodeFunctionData({ abi: REDEEM_V2_ABI, functionName: "sweepToFunder", args: [[cfg.tokens.rif, cfg.tokens.usdrif, cfg.tokens.usdt0]] });
+      return { to: this.solver, data, amount, owner: chain.me, sendable: true };
+    }
     const [amount, owner, funder] = await Promise.all([
       balanceOf(chain, cfg.tokens.rif, this.solver),
       chain.pub.readContract({ address: this.solver, abi: INVENTORY_SOLVER_ABI, functionName: "owner" }) as Promise<Address>,
@@ -1289,7 +1371,8 @@ export class RedeemFiller {
    */
   async approveRifCall(): Promise<{ to: Address; data: Hex } | undefined> {
     const { cfg, chain } = this;
-    for (const token of this.rc.mintFill ? [cfg.tokens.rif, cfg.tokens.usdrif] : [cfg.tokens.rif]) {
+    const tokens = this.rc.v2 ? [cfg.tokens.rif, cfg.tokens.usdrif, cfg.tokens.usdt0] : this.rc.mintFill ? [cfg.tokens.rif, cfg.tokens.usdrif] : [cfg.tokens.rif];
+    for (const token of tokens) {
       if ((await allowanceFrom(chain, token, chain.me, this.solver)) >= 2n ** 128n) continue;
       return { to: token, data: encodeFunctionData({ abi: erc20Abi, functionName: "approve", args: [this.solver, 2n ** 256n - 1n] }) };
     }
@@ -1374,8 +1457,13 @@ export class RedeemFiller {
     if (value < rc.minFillUsd6) return { ok: false, reason: "redeem: below REDEEM_MIN_FILL_USD" };
     if (cap.rbtc < cap.execFee) return { ok: false, reason: "redeem: solver RBTC float short" };
     const minUsdrif = k.via === undefined ? swapped : (swapped * (10_000n - rs)) / 10_000n;
-    const grossOut = RedeemFiller.floorRif((minUsdrif * 10n ** 18n) / pACtp, rs);
-    const capOut = [cap.bal + fund.available, cap.maxFill, cap.window].reduce((a, b) => (a < b ? a : b));
+    let grossOut = RedeemFiller.floorRif((minUsdrif * 10n ** 18n) / pACtp, rs);
+    // v2 values a maker's USD₮0 at par against the RIF at MoC's price: never quote more.
+    if (this.rc.v2 && k.via !== undefined) {
+      const par = (amountIn * 10n ** 30n) / pACtp;
+      if (grossOut > par) grossOut = par;
+    }
+    const capOut = [cap.bal + (this.rc.v2 ? 0n : fund.available), cap.maxFill, cap.window].reduce((a, b) => (a < b ? a : b));
     if (capOut < grossOut) return { ok: false, reason: `redeem: RIF float (solver + funder) / caps ${fmtUnits(capOut, 18)} below the ticket's ${fmtUnits(grossOut, 18)} RIF` };
     const blocker = await mocRedeemBlocker(chain, cfg, grossOut);
     if (blocker) return { ok: false, reason: `redeem: ${blocker}` };
@@ -1427,7 +1515,7 @@ export class RedeemFiller {
     if (blocker) return { ok: false, reason: `redeem: ${blocker}` };
     const minRif = k.via === undefined ? swapped : (swapped * (10_000n - rs)) / 10_000n;
     const grossOut = RedeemFiller.floorRif((minRif * pACtp) / 10n ** 18n, rs);
-    const capOut = [cap.bal + fund.available, cap.maxFill, cap.window].reduce((a, b) => (a < b ? a : b));
+    const capOut = [cap.bal + (this.rc.v2 ? 0n : fund.available), cap.maxFill, cap.window].reduce((a, b) => (a < b ? a : b));
     if (capOut < grossOut) return { ok: false, reason: `redeem: USDRIF float (solver + funder) / caps ${fmtUnits(capOut, 18)} below the ticket's ${fmtUnits(grossOut, 18)} USDRIF` };
     const gasUnits = this.pricedGas(this.shape(t.usdrif, k.via === undefined ? t.rif : t.usdt0), k.via === undefined ? rc.mintGasEstimate : rc.swapGasEstimate);
     const costUsd6 = await this.deps.rbtcToUsd6(gasPrice * (gasUnits + extraGas) + cap.execFee);

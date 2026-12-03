@@ -1,5 +1,5 @@
 import type { Address } from "viem";
-import { quoteRifToUsdt0, quoteWrbtcToUsdt0, withSendGasPrice, type Chain } from "./chain";
+import { quoteRifToUsdt0, quoteWrbtcToUsdt0, setPendingSolverRif, withSendGasPrice, type Chain } from "./chain";
 import { AUCTION_RECHECK_MS, legacyRouteConfig, type Config } from "./config";
 import { dispatch, type Strategy } from "./dispatch";
 import { Filler, type FillOutcome } from "./filler";
@@ -204,6 +204,8 @@ export class Engine {
       });
       this.redeem = rd;
       this.strategies.push({ name: "redeem", consider: (e) => rd.consider(e), accepts: (e) => rd.accepts(e) });
+      // v2: RIF paid out of this EOA is back only once MoC executes; the band counts it meanwhile.
+      setPendingSolverRif(cfg.redeem.v2 ? () => rd.pendingRedemptionRif() : undefined);
     }
     if (cfg.strategies.inventory) {
       const f = new Filler(cfg, chain, this.budget, log, mark, this.guard, this.gasRatios);

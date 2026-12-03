@@ -79,6 +79,63 @@ const swapLegComponents = [
   { name: "data", type: "bytes" },
 ] as const;
 
+/**
+ * The redeem solver v2 (`RootstockRedeemSolver`, task 34): one entry, `fill(fills, permits, op)`,
+ * payable (the MoC exec fee). Every payout is drawn from the funder (this EOA) and swept back.
+ */
+export const REDEEM_V2_ABI = [
+  {
+    type: "function",
+    name: "fill",
+    stateMutability: "payable",
+    inputs: [
+      {
+        name: "fills",
+        type: "tuple[]",
+        components: [
+          { name: "order", type: "tuple", components: orderComponents },
+          { name: "sig", type: "bytes" },
+          { name: "fillAmountIn", type: "uint256" },
+          { name: "maxSpent", type: "uint256" },
+          { name: "kind", type: "uint8" },
+          { name: "draw", type: "uint256" },
+          { name: "swap", type: "tuple", components: swapLegComponents },
+        ],
+      },
+      {
+        name: "permits",
+        type: "tuple[]",
+        components: [
+          { name: "token", type: "address" },
+          { name: "owner", type: "address" },
+          { name: "value", type: "uint256" },
+          { name: "deadline", type: "uint256" },
+          { name: "v", type: "uint8" },
+          { name: "r", type: "bytes32" },
+          { name: "s", type: "bytes32" },
+        ],
+      },
+      {
+        name: "op",
+        type: "tuple",
+        components: [
+          { name: "kind", type: "uint8" },
+          { name: "qTP", type: "uint256" },
+          { name: "limit", type: "uint256" },
+          { name: "draw", type: "uint256" },
+        ],
+      },
+    ],
+    outputs: [
+      { name: "paid", type: "uint256[][]" },
+      { name: "opId", type: "uint256" },
+    ],
+  },
+  { type: "function", name: "sweepToFunder", stateMutability: "nonpayable", inputs: [{ name: "tokens", type: "address[]" }], outputs: [] },
+  { type: "function", name: "funder", stateMutability: "view", inputs: [], outputs: [{ type: "address" }] },
+  { type: "function", name: "KIND_PLAIN", stateMutability: "view", inputs: [], outputs: [{ type: "uint8" }] },
+] as const;
+
 export const INVENTORY_SOLVER_ABI = [
   {
     type: "function",
@@ -679,6 +736,17 @@ export async function quoteUsdrifToUsdt0(c: Chain, cfg: Config, amountIn: bigint
  * saw only the EOA would buy RIF the operator already holds and never drain it (task 32 B.4).
  * They count in the band's value, never as the EOA's spendable float.
  */
+/**
+ * The RIF the redeem solver's QUEUED redemptions will deliver (their `qACmin`), as the redeem
+ * strategy tracks them. v2 (task 34) pays a RIF buy out of this EOA and the refill lands on the
+ * solver only when MoC executes: until then the RIF is the operator's but in no balance, and the
+ * band would read a refill it does not need. The engine registers its redeem strategy here.
+ */
+let pendingSolverRif: (() => bigint) | undefined;
+export function setPendingSolverRif(fn: (() => bigint) | undefined): void {
+  pendingSolverRif = fn;
+}
+
 export async function walletMix(c: Chain, cfg: Config): Promise<WalletMix> {
   const solver = cfg.redeem?.solver;
   const [usdt0, usdrif, rif, pACtp, solverRif, extUsdt0, owedRif] = await Promise.all([
@@ -694,7 +762,8 @@ export async function walletMix(c: Chain, cfg: Config): Promise<WalletMix> {
   // queue (the solver holds 0 RIF then): without it a RIF buy looked like the band falling
   // below LOW and triggered a refill (2026-12-03: a 12.33 USDRIF redeem, ~$0.78, after the
   // first redemption-backed fill). Once the redemption lands, the solver's balance covers it.
-  const extRif = solverRif > owedRif ? solverRif : owedRif;
+  const pending = pendingSolverRif?.() ?? 0n;
+  const extRif = (solverRif > owedRif ? solverRif : owedRif) + pending;
   return { usdt0, usdrif, rif, pACtp, ...(solver ? { extRif, extUsdt0 } : {}) };
 }
 
