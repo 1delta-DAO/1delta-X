@@ -220,6 +220,7 @@ describe("redeem config: REDEEM_SOLVER is the switch, every knob has a code defa
       mintGasEstimate: 500_000n,
       rifTarget: 0n,
       rifShareBps: 0n,
+      overInventory: true,
     });
     expect(loadConfig({ ...ENV, REDEEM_RIF_TARGET: "20000" }).redeem).toMatchObject({ rifTarget: 20_000n * E18 });
     expect(loadConfig({ ...ENV, REDEEM_SWAP_OUT: "", REDEEM_RIF_FILL: "0" }).redeem).toMatchObject({ swapOut: [], rifFill: false });
@@ -488,6 +489,37 @@ describe("Quoter: a USDRIF → USD₮0 ticket quotes the redemption at no less t
     const v = await quoter(true).quote({ ...req, delivery: "direct" });
     if (!v.ok) throw new Error(v.reason);
     expect(v.quote.strategy).toBe("route");
+  });
+});
+
+describe("REDEEM_OVER_INVENTORY: a redemption that beats the DEX wins over our own spot inventory (M1)", () => {
+  // $70 USD₮0 → RIF at 2026-12-03 prices: spot 2,225 RIF, the redemption's refill 2,215, the DEX ~2,200.
+  const R = 10n ** 18n;
+  const routeCand: PricedCandidate = { strategy: "route", grossOut: 2_213n * R, costOut: 13n * R, gasUnits: 300_000n, source: "oku" };
+  const spotCand: PricedCandidate = { strategy: "inventory", delivery: "pull", grossOut: 2_230n * R, costOut: 5n * R, gasUnits: 150_000n, source: "inventory-spot" };
+  const redeemCand = { strategy: "redeem" as const, delivery: "pull" as const, grossOut: 2_215n * R, costOut: 40n * R, capOut: 5_000n * R, gasUnits: 560_000n, source: "redemption", subsidyRoomOut: 40n * R };
+  function quoter(env: Record<string, string> = {}) {
+    const route = { autoPullWorthIt: async () => false, quoteRoute: async () => ({ ok: true as const, candidate: routeCand }) };
+    const inventory = { quoteInventory: async () => ({ ok: true as const, candidate: spotCand }) };
+    const redeem = { quotes: () => true, quote: async () => ({ ok: true as const, candidate: redeemCand }) };
+    return new Quoter(loadConfig({ ...ENV, AGGREGATOR_SOLVER: "0x00000000000000000000000000000000000050a1", ...env }), { pub: { getGasPrice: async () => GAS_PRICE } }, { checkGasPrice: () => undefined }, new QuoteBook(), { route: route as never, inventory: inventory as never, redeem: redeem as never });
+  }
+  const req = { chainId: 30, tokenIn: USD0, tokenOut: RIF, amountIn: 70_000_000n, side: "buy" as const, delivery: "auto" as const };
+  const net = (c: PricedCandidate) => netQuote({ grossOut: c.grossOut, costOut: c.costOut, gasMarginBps: cfg.quote.gasMarginBps, toleranceBps: cfg.quote.toleranceBps }).amountOut;
+
+  it("on (default): the redemption wins, quoted up to its refill (between the DEX and spot)", async () => {
+    const v = await quoter().quote(req);
+    if (!v.ok) throw new Error(v.reason);
+    expect(v.quote).toMatchObject({ strategy: "redeem", delivery: "pull", route: { source: "redemption" } });
+    expect(v.quote.amountOut).toBe(redeemCand.grossOut); // the whole room: value + subsidy (= the gas) − the gas
+    expect(v.quote.amountOut).toBeGreaterThan(net(routeCand));
+    expect(v.quote.amountOut).toBeLessThan(net(spotCand));
+  });
+
+  it("off: spot keeps the ticket (the redemption cannot match it)", async () => {
+    const v = await quoter({ REDEEM_OVER_INVENTORY: "0" }).quote(req);
+    if (!v.ok) throw new Error(v.reason);
+    expect(v.quote).toMatchObject({ strategy: "inventory", amountOut: net(spotCand) });
   });
 });
 

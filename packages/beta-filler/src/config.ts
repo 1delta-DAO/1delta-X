@@ -625,6 +625,13 @@ export interface RedeemConfig {
    * the RIF target follows every top-up and the RIF price. Wins over `rifTarget`.
    */
   rifShareBps: bigint;
+  /**
+   * `REDEEM_OVER_INVENTORY` (default ON, 2026-12-03): quotes prefer a redemption-backed fill
+   * over our own wallet inventory (spot, the RIF rail) whenever the redemption beats the DEX
+   * routes; the maker then gets up to the inventory's price within the subsidy room. Off =
+   * the redemption must also match the inventory's price.
+   */
+  overInventory: boolean;
 }
 
 /** `REDEEM_SWAP_OUT`: `token:fee` pairs (fee = the USD₮0/token Oku pool tier). */
@@ -659,6 +666,7 @@ function loadRedeem(env: Env): RedeemConfig | undefined {
     mintGasEstimate: posInt(env, "REDEEM_MINT_GAS_ESTIMATE", 500_000),
     rifTarget: fixed(env, "REDEEM_RIF_TARGET", "0", 18),
     rifShareBps: bps(env, "REDEEM_RIF_SHARE_BPS", 0),
+    overInventory: flag(env, "REDEEM_OVER_INVENTORY", true),
   };
 }
 

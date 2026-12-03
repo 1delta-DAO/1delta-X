@@ -136,6 +136,14 @@ export interface PricedCandidate {
  * budget covers the gap — `value − cost + room` is the most the budget allows — and capped
  * by the solver's capacity. 0 = it cannot match (the others then quote alone).
  */
+/** The most the redeem candidate can quote: its value plus the subsidy room, less its cost, within its capacity. */
+const minOf = (a: bigint, b: bigint) => (a < b ? a : b);
+
+export function redeemRoomOut(c: PricedCandidate): bigint {
+  const room = c.grossOut + (c.subsidyRoomOut ?? 0n) - c.costOut;
+  return c.capOut !== undefined && c.capOut < room ? c.capOut : room;
+}
+
 export function redeemQuoteOut(c: PricedCandidate, floorOut: bigint, p: { gasMarginBps: bigint; toleranceBps: bigint }): bigint {
   const own = netQuote({ grossOut: c.grossOut, costOut: c.costOut, gasMarginBps: p.gasMarginBps, toleranceBps: p.toleranceBps }).amountOut;
   const room = c.grossOut + (c.subsidyRoomOut ?? 0n) - c.costOut;
@@ -549,6 +557,8 @@ export class Quoter {
     if (req.chainId !== this.cfg.chainId) return { ok: false, reason: `chainId must be ${this.cfg.chainId}` };
     const { priced, gasPrice, reasons, nativeNote } = await this.price(req);
     let best: { c: PricedCandidate; n: ReturnType<typeof netQuote> } | undefined;
+    // The best candidate that does NOT spend our own wallet (the DEX routes).
+    let bestRoute: bigint | undefined;
     for (const c of priced) {
       if (c.strategy === "redeem") continue; // matched against the best of the others, below
       const n = netQuote({ grossOut: c.grossOut, costOut: c.costOut, gasMarginBps: p.gasMarginBps, toleranceBps: p.toleranceBps, capOut: c.capOut });
@@ -557,13 +567,20 @@ export class Quoter {
         continue;
       }
       if (!best || n.amountOut > best.n.amountOut) best = { c, n };
+      if (c.strategy === "route" && (bestRoute === undefined || n.amountOut > bestRoute)) bestRoute = n.amountOut;
     }
     // REDEEM: at least what the best other route quotes, the gap paid from the subsidy
     // budget (redeemQuoteOut); it wins a tie — the maker gets the same and the fill is
     // redemption-backed. When it cannot match, the others quote alone (no redemption).
+    // REDEEM_OVER_INVENTORY (2026-12-03, the grant's M1 KPI): our own inventory (spot, the
+    // rail) does not count as "another route": the redemption must beat the DEX only, and
+    // then gets as close to the inventory's price as its subsidy room allows. Both pay out
+    // the same wallet's RIF; the maker still gets more than the DEX gives.
     const rc = priced.find((c) => c.strategy === "redeem");
     if (rc) {
-      const out = redeemQuoteOut(rc, best?.n.amountOut ?? 0n, p);
+      const overInventory = this.cfg.redeem?.overInventory === true && best?.c.strategy === "inventory";
+      let out = redeemQuoteOut(rc, (overInventory ? bestRoute : best?.n.amountOut) ?? 0n, p);
+      if (out > 0n && overInventory && best!.n.amountOut > out) out = minOf(best!.n.amountOut, redeemRoomOut(rc));
       const charge = (rc.costOut * (10_000n + p.gasMarginBps) + 9_999n) / 10_000n;
       if (out > 0n) best = { c: rc, n: { amountOut: out, chargeOut: charge, toleranceOut: 0n } };
       else reasons.push("redeem: cannot match the best other route within the subsidy budget / solver capacity");
