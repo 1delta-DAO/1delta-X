@@ -136,6 +136,10 @@ orders up to 7 days. Retained spread on v3 is paid out with
 | --- | --- | --- |
 | RootstockInventorySolver | `0x8EbfD8ee6736B5797D77b1B5B22EBe7B668e2743` | `0x46b563698c8bf2ed0fb3cddadcbbd99b9e6a021f9ae55ffcc8bd91796b4416c0` (block 9,459,761) |
 
+**Verified 2026-12-03 on Sourcify: exact match** (runtime and creation; source = commit
+`7cd3dad`, profile `solvers-deploy`). The first redemption-backed fill:
+`0xe5f1fe37…4146` (block 9,465,379), after the maker's permit was relayed in `0x60649f0b…`.
+
 Owner = deployer `0x00001d4754680958E7f8fe42D60842Ebde4Cb30D`; operator and funder =
 `0xcafe35944e3195d59b4a354Ea23D60a0445c083a`; `usdt0()` = USD₮0, `rif()` = RIF; runtime
 20,668 B. Whole script: 5,569,386 gas, 0.000145 RBTC at 26.07 Mwei. Deployed unfunded

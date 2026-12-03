@@ -387,6 +387,14 @@ describe("the RIF band counts the solver's RIF and USD₮0 (B.4)", () => {
     const { REDEEM_SOLVER: _, ...off } = ENV;
     expect(await walletMix(chain, loadConfig(off))).not.toHaveProperty("extRif");
   });
+
+  it("RIF lent to the solver counts while its redemption waits (solver 0 RIF): no false refill (2026-12-03)", async () => {
+    const pending = fakeChain({ owed: 2_490n * E18, solverBal: {} });
+    expect(await walletMix(pending.chain, cfg)).toMatchObject({ extRif: 2_490n * E18 });
+    // Landed: the solver's balance (the loan + the redemption's margin) is what counts.
+    const landed = fakeChain({ owed: 2_490n * E18, solverBal: { [RIF.toLowerCase()]: 2_518n * E18 } });
+    expect(await walletMix(landed.chain, cfg)).toMatchObject({ extRif: 2_518n * E18 });
+  });
 });
 
 describe("pricing: the maker never gets less than the best other route at the same block (pinned quote set)", () => {

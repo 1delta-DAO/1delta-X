@@ -681,14 +681,20 @@ export async function quoteUsdrifToUsdt0(c: Chain, cfg: Config, amountIn: bigint
  */
 export async function walletMix(c: Chain, cfg: Config): Promise<WalletMix> {
   const solver = cfg.redeem?.solver;
-  const [usdt0, usdrif, rif, pACtp, extRif, extUsdt0] = await Promise.all([
+  const [usdt0, usdrif, rif, pACtp, solverRif, extUsdt0, owedRif] = await Promise.all([
     balanceOf(c, cfg.tokens.usdt0),
     balanceOf(c, cfg.tokens.usdrif),
     balanceOf(c, cfg.tokens.rif),
     mocPACtp(c, cfg),
     solver ? balanceOf(c, cfg.tokens.rif, solver) : 0n,
     solver ? balanceOf(c, cfg.tokens.usdt0, solver) : 0n,
+    solver ? (c.pub.readContract({ address: solver, abi: INVENTORY_SOLVER_ABI, functionName: "owedToFunder", args: [c.me, cfg.tokens.rif] }) as Promise<bigint>).catch(() => 0n) : 0n,
   ]);
+  // RIF the EOA LENT the solver is still the operator's while its redemption waits in MoC's
+  // queue (the solver holds 0 RIF then): without it a RIF buy looked like the band falling
+  // below LOW and triggered a refill (2026-12-03: a 12.33 USDRIF redeem, ~$0.78, after the
+  // first redemption-backed fill). Once the redemption lands, the solver's balance covers it.
+  const extRif = solverRif > owedRif ? solverRif : owedRif;
   return { usdt0, usdrif, rif, pACtp, ...(solver ? { extRif, extUsdt0 } : {}) };
 }
 
