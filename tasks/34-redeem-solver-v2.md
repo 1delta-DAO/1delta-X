@@ -1,6 +1,6 @@
 # 34. Redeem solver v2: one treasury, permit in the fill, redemption decoupled from the maker's token
 
-- **Status:** design, awaiting decisions (§5). Nothing built.
+- **Status:** contract BUILT (`src/inventory/RootstockRedeemSolver.sol`, 17,307 B via-IR runs 1e6), fork tests green (`test/RootstockRedeemSolver.t.sol`, 16). Filler, deploy script and live-Settlement fork test pending. Not deployed.
 - **Package:** `packages/solvers` (new `src/inventory/RootstockRedeemSolver.sol`), `packages/beta-filler` (`redeem.ts`), `packages/filler-worker`
 - **Severity:** high (M1 economics and UX)
 - **Source:** the first redemption-backed fill, `0xe5f1fe37…4146` (2026-12-03), and the
@@ -81,7 +81,22 @@ fill(order, sig, fillAmountIn, maxSpent, permit?, redeemQTP, qACmin)  payable
 - The quote charges the exec fee only on fills that redeem. A batch fill carries it, with
   the subsidy covering it as today.
 
-## 5. Decisions needed before building
+## 5. Decisions (2026-12-03, the user)
+
+- **Redemption policy: per pair.** `perFill` for RIF buys (the M1 path), `batch` for the rest.
+- **Keep the mint and WRBTC paths** (kinds 1 and 2, and the `mintTP` op).
+- **`fillBatch` is a must**: v2's one entry takes any number of orders (`fill(FillLeg[], …)`).
+
+Measured on the fork, same $100 USD₮0 → RIF buy, solver call only
+(`test_gas_v1_vs_v2_rifBuy`):
+
+| | gas |
+| --- | --- |
+| v1 `executeFillSwapAndRedeem` (borrow RIF, swap USD₮0 → USDRIF, redeem) | 579,448 (live: 582,749) |
+| v2 `fill` + redeem of the funder's USDRIF (no swap) | 448,220 (−23 %) |
+| v2 `fill`, no op (batch policy) | 161,404 (−72 %) |
+
+The original questions, kept for the record:
 
 1. **The M1 KPI.** The thread says each fill combines the payout and a redemption in ONE
    transaction. `batch` breaks that for every fill that doesn't redeem. `perFill` with a
