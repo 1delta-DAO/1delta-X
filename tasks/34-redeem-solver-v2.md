@@ -1,6 +1,6 @@
 # 34. Redeem solver v2: one treasury, permit in the fill, redemption decoupled from the maker's token
 
-- **Status:** contract BUILT (`src/inventory/RootstockRedeemSolver.sol`, 17,307 B via-IR runs 1e6), fork tests green (`test/RootstockRedeemSolver.t.sol`, 16). Filler, deploy script and live-Settlement fork test pending. Not deployed.
+- **Status:** BUILT, not deployed. Contract `src/inventory/RootstockRedeemSolver.sol` (17,307 B), deploy script `script/DeployRootstockRedeemSolver.s.sol` (mainnet dry run: configuration verified, 0.000159 RBTC), fork tests (16 unit + 3 on the live core), filler `REDEEM_SOLVER_VERSION=2`. Policy as decided: every redeemable pair redeems (or mints) in its own fill (the regular path); batching is in the contract, unused for now.
 - **Package:** `packages/solvers` (new `src/inventory/RootstockRedeemSolver.sol`), `packages/beta-filler` (`redeem.ts`), `packages/filler-worker`
 - **Severity:** high (M1 economics and UX)
 - **Source:** the first redemption-backed fill, `0xe5f1fe37…4146` (2026-12-03), and the
@@ -131,3 +131,19 @@ The original questions, kept for the record:
   the contract empty after each call.
 - The audit suite ported from v1 (`RootstockInventorySolverAudit.t.sol`) passes against v2.
 - Launch gate D recorded here, with transactions.
+
+## 7. Live-core fork results (block 9,465,400, the app's gasless market RIF buy)
+
+| | gas (solver call) |
+| --- | --- |
+| v1 live fill `0xe5f1…4146` | 582,749, plus the permit relay tx 45,722 |
+| v2, first fill on a fresh contract (cold outflow windows) | 578,914, permit included |
+| v2, steady state | **378,166**, permit included (−35 % vs v1, one tx instead of two) |
+
+## 8. Rollout (in order)
+
+1. Deploy: `FOUNDRY_PROFILE=solvers-deploy forge script packages/solvers/script/DeployRootstockRedeemSolver.s.sol --rpc-url https://public-node.rsk.co --account deployer --sender 0x00001d4754680958E7f8fe42D60842Ebde4Cb30D --legacy --with-gas-price 24406880 --broadcast`, then Sourcify-verify.
+2. Approve v2 from the EOA for RIF, USDRIF and USD₮0: `scripts/admin.sh approve-solver-rif` three times (with v2 configured).
+3. Filler: `REDEEM_SOLVER` = the v2 address, `REDEEM_SOLVER_VERSION = "2"` (replaces the default-valued `USDRIF_RESERVE = "0"` line, 128-binding cap). The app's `#solver` page and dashboard name v2.
+4. Retire v1: revoke the EOA's RIF and USDRIF approvals to `0x8Ebf…2743`, `setFunder(0)`, the owner withdraws its 0.0002 RBTC.
+5. Launch gate D: the quote probe, one gasless fill in the app, the logs, the contract empty.
