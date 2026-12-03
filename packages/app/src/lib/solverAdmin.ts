@@ -24,7 +24,7 @@ export interface SolverContract {
   address: Address;
 }
 
-/** Our solver contracts per chain (docs/deployment-rootstock-beta.md). Legacy v2 holds only 1-wei floors: left out. */
+/** Our solver contracts per chain (docs/deployment-rootstock-beta.md). v1 `0x33cc…` and v2 `0x48db…` hold only 1-wei floors (2026-12-03): left out. */
 export const SOLVER_CONTRACTS: Record<number, SolverContract[]> = {
   30: [
     { kind: "aggregator", name: "AggregatorFillSolver v3 (route fills)", address: "0x5987A4AFE1b680DAC657506B69C56b06FFe86cD1" },
@@ -94,10 +94,18 @@ export interface AdminToken {
   decimals: number;
 }
 
-/** The native coin first, then every pinned token of the chain. */
+/**
+ * Tokens the solvers have been paid in that the app no longer lists: legacy RIFP (removed
+ * from the markets 2026-11-26) still sits in v3's retained spread.
+ */
+const RETIRED_TOKENS: Record<number, AdminToken[]> = {
+  30: [{ symbol: "RIFP (legacy)", address: "0xF4d27C56595eD59B66cC7f03CFF5193E4Bd74a61", decimals: 18 }],
+};
+
+/** The native coin first, then every pinned token of the chain, then the retired ones. */
 export function adminTokens(chainId: number, nativeSymbol: string): AdminToken[] {
   const pinned = Object.entries(TOKENS[chainId] ?? {}).map(([symbol, p]) => ({ symbol, address: p.address as Address, decimals: p.decimals }));
-  return [{ symbol: nativeSymbol, address: zeroAddress, decimals: 18 }, ...pinned];
+  return [{ symbol: nativeSymbol, address: zeroAddress, decimals: 18 }, ...pinned, ...(RETIRED_TOKENS[chainId] ?? [])];
 }
 
 export interface SolverRow {
