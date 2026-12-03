@@ -358,12 +358,25 @@ export default {
  */
 async function serveAsset(request, env) {
   const response = await env.ASSETS.fetch(request);
+  // A missing FILE (a script, a stylesheet, an image) is a 404 the browser must not keep.
+  // The platform answers it with the SPA's index.html, 200 and max-age=14400: a client
+  // that asks for a new bundle a moment before the deploy serves it caches that HTML
+  // under the bundle's URL for 4 hours, and the app stays blank across reloads
+  // ("Expected a JavaScript module script … MIME type text/html", 2026-12-03).
+  if (isMissingFile(request, response)) return new Response("Not found", { status: 404, headers: { "content-type": "text/plain", "cache-control": "no-store" } });
   if (response.status !== 404) return response;
   const wantsHtml = request.method === "GET" && (request.headers.get("accept") ?? "").includes("text/html");
   if (!wantsHtml) return response;
   const url = new URL(request.url);
   url.pathname = "/index.html";
   return env.ASSETS.fetch(new Request(url, request));
+}
+
+/** A request for a non-HTML file (it has an extension) answered with HTML: the SPA fallback, not the file. */
+function isMissingFile(request, response) {
+  const path = new URL(request.url).pathname;
+  if (!/\.[A-Za-z0-9]+$/.test(path) || /\.html?$/.test(path)) return false;
+  return (response.headers.get("content-type") ?? "").startsWith("text/html");
 }
 
 function preflight() {

@@ -55,4 +55,19 @@ describe("Pages worker entry module", () => {
     expect(asked).toEqual(["/"]);
     expect(es.headers.get("x-frame-options")).toBe("DENY");
   });
+
+  it("a missing bundle file is a no-store 404, not the SPA's HTML the browser would cache for 4 h", async () => {
+    // @ts-expect-error — plain JS worker module
+    const worker = (await import("../public/_worker.js")).default as { fetch: (r: Request, env: unknown) => Promise<Response> };
+    // What Pages' ASSETS does for an unknown path: index.html, 200, cacheable.
+    const env = { ASSETS: { fetch: async () => new Response("<html>", { status: 200, headers: { "content-type": "text/html; charset=utf-8", "cache-control": "public, max-age=14400" } }) } };
+    const js = await worker.fetch(new Request("https://app.example/assets/main-gone.js", { headers: { accept: "*/*" } }), env);
+    expect(js.status).toBe(404);
+    expect(js.headers.get("cache-control")).toBe("no-store");
+    // Deep links (no extension) and pages still get the app.
+    for (const path of ["/", "/some/deep/link", "/index.html"]) {
+      const page = await worker.fetch(new Request(`https://app.example${path}`, { headers: { accept: "text/html" } }), env);
+      expect(page.status).toBe(200);
+    }
+  });
 });
