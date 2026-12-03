@@ -270,6 +270,25 @@ See `packages/beta-filler/README.md`, "RIF-target mode".
 **Report:** `cd packages/beta-filler && REDEEM_SOLVERS=<address> EXCLUDE=<team,test wallets>
 npx tsx e2e/redemption-report.ts` (chain data only; `FORMAT=md` for the thread).
 
+## RootstockRedeemSolver, redeem solver v2 (task 34) — DEPLOYED 2026-12-03, not yet driven by the filler
+
+| contract | address | tx (block) |
+| --- | --- | --- |
+| RootstockRedeemSolver | `0x4F3A17eaE5C9D0f5a8cdeB45365eDd00556DbA9A` | `0x32dc0c83f34938a371d6bfe2903bc3b90fbc48e491652b00864b14c7603e61bf` (block 9,465,595) |
+
+**Verified 2026-12-03 on Sourcify: exact match** (runtime and creation; source = commit
+`2deb440`, profile `solvers-deploy`; job `193ce47a-9a93-414a-9ab9-073cf0c624ea`).
+
+Owner = deployer `0x00001d4754680958E7f8fe42D60842Ebde4Cb30D`; operator and funder =
+`0xcafe35944e3195d59b4a354Ea23D60a0445c083a`; runtime 17,307 B. Whole script (deploy + 14
+configuration calls, all status 1): 4,849,501 gas at 27 Mwei. Read back on chain: the five
+`fillMinRate` routes, the three per-fill / hourly caps and the SwapRouter02 allowlist match
+`RootstockRedeemSetup.defaults()`. Holds nothing by design; the operator EOA is the only
+treasury. Deploy, approvals and switch-over: `tasks/34-redeem-solver-v2.md` §8.
+
+v1's RBTC float (0.000191 RBTC) was withdrawn to the operator EOA the same day with
+`packages/solvers/script/withdraw-v1-rbtc.sh --send`.
+
 ## Read back on mainnet (2026-10-09)
 
 Settlement `PERMIT3()` = Permit3; lens `SETTLEMENT()` and `CHECKS()` as above; solver
