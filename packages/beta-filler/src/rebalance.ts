@@ -55,7 +55,8 @@ const minOf = (a: bigint, b: bigint) => (a < b ? a : b);
 
 /** What one rebalancer action did. */
 export interface RebalanceOutcome {
-  action: "redeem" | "sell-rif" | "mint" | "refill" | "drain" | "spot";
+  /** `return`: the redeem solver's loan paid back to this EOA (engine.ts `returnFunderLoan`). */
+  action: "redeem" | "sell-rif" | "mint" | "refill" | "drain" | "spot" | "return";
   status: "sent" | "dry-run" | "held" | "skipped" | "failed";
   /** The tx sent (the action itself, or the approval it needs first). */
   tx?: Hex;
@@ -97,16 +98,22 @@ export class Rebalancer {
   ) {}
 
   /**
-   * One step, at most one tx. With the RIF band on (SELL_RIF / BUY_RIF) NOTHING runs on its
+   * One step, at most one tx. With the RIF band on (SELL_RIF / BUY_RIF) nothing SELLS on its
    * own (operator's rule — unpredictable gas and conversion fees: spot since 2026-10-19,
-   * the RIF band since 2026-10-20): RIF and USDRIF move only with the flow, and the step
-   * only carries the next leg of a re-centring the operator started ({@link rebalanceRif}).
-   * SPOT reserves are never rebalanced here either (`spotStep` is an admin action). With the
-   * band off: redeem USDRIF if needed, then sell RIF if needed.
+   * the RIF band since 2026-10-20): the step carries the next leg of a re-centring the
+   * operator started ({@link rebalanceRif}), and with RAIL_AUTO_REFILL (2026-12-03) the
+   * band's BUY side — RIF below LOW bought back to target, USDRIF below target redeemed —
+   * so the wallet holds the RIF the redeem solver lends. SPOT reserves are never rebalanced
+   * here (`spotStep` is an admin action). With the band off: redeem USDRIF if needed, then
+   * sell RIF if needed.
    */
   async step(): Promise<RebalanceOutcome | undefined> {
     if (this.cfg.policy.sellRif || this.cfg.policy.buyRif) {
-      return this.state.railRebalance ? this.continueRail() : undefined;
+      if (this.state.railRebalance) return this.continueRail();
+      if (!this.cfg.policy.railAutoRefill) return undefined;
+      const r = await this.railStep(false, true);
+      // A MoC op still in its queue: wait quietly, as the band would.
+      return r?.status === "held" ? undefined : r;
     }
     const r = await this.redeemIfNeeded();
     if (r && (r.status === "sent" || r.status === "failed")) return r;
@@ -127,11 +134,12 @@ export class Rebalancer {
    *      redeems it next);
    *   4. RIF above RIF_SHARE_HIGH_BPS → `mintTP` the excess RIF into USDRIF (step 2 swaps
    *      it to USDT0 next).
-   * `force` (admin) rebalances to target from anywhere inside the band too. Nothing
+   * `force` (admin) rebalances to target from anywhere inside the band too; `buyOnly`
+   * (RAIL_AUTO_REFILL) takes only the RIF-buying legs — step 2's redeem and step 3. Nothing
    * smaller than MIN_FILL_USDT0 is moved; USDT0_RESERVE is never spent; a pool more than
    * USDRIF_PEG_TOLERANCE_BPS off $1 is refused. With the band on, RIF is never auto-sold.
    */
-  async railStep(force = false): Promise<RebalanceOutcome | undefined> {
+  async railStep(force = false, buyOnly = false): Promise<RebalanceOutcome | undefined> {
     const { cfg, chain } = this;
     const p = cfg.policy;
     if (await this.queueBusy()) return { action: "refill", status: "held", reason: `MoC op ${this.state.pendingOp} not executed yet` };
@@ -145,7 +153,7 @@ export class Rebalancer {
     const usdrifFree = m.usdrif > usdrifKeep ? m.usdrif - usdrifKeep : 0n;
     // 2. USDRIF on hand: in batches, or at once when RIF is below the band.
     const urgent = band.gap18 >= dust18 && band.shareBps < p.rifShareLowBps;
-    if (usdrifFree >= dust18 && (urgent || force || usdrifFree >= p.railUsdrifBatch)) {
+    if (usdrifFree >= dust18 && (urgent || force || usdrifFree >= p.railUsdrifBatch) && (!buyOnly || band.gap18 >= dust18)) {
       if (band.gap18 >= dust18) {
         // Redeem what fills the gap (the MoC fee comes off the RIF paid out).
         const want = (band.gap18 * 10_000n) / (10_000n - MOC_FEE_BPS);
@@ -165,7 +173,7 @@ export class Rebalancer {
       return this.swap("refill", cfg.tokens.usdt0, cfg.tokens.usdrif, amountIn, `refill (${where})`);
     }
     // 4. Above the band (or forced above target): mint the excess RIF into USDRIF.
-    if (-band.gap18 >= dust18 && (force || band.shareBps > p.rifShareHighBps)) {
+    if (!buyOnly && -band.gap18 >= dust18 && (force || band.shareBps > p.rifShareHighBps)) {
       // Mint USDRIF worth the excess net of the fee and slippage, so ≤ the excess RIF is pulled.
       // Never more than the EOA's OWN RIF: the band also counts the redeem solver's RIF
       // (`extRif`), which only the solver's owner can withdraw (redeem.ts `withdrawRifCall`).

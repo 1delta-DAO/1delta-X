@@ -350,6 +350,13 @@ export interface Policy {
   rifShareLowBps: bigint;
   rifShareTargetBps: bigint;
   rifShareHighBps: bigint;
+  /**
+   * `RAIL_AUTO_REFILL` (default off): the regular rebalancer step buys RIF back to target
+   * on its own once the band drops below `low` (USDT0 → USDRIF, then `redeemTP`), and
+   * redeems collected USDRIF below target. The SELL direction (mint, USDRIF → USDT0) stays
+   * an operator action. On, the wallet accumulates the RIF the redeem solver lends from.
+   */
+  railAutoRefill: boolean;
   /** USDT0 never spent by the rail (refills, RIF buys) — kept for the USDRIF buy side, 6 dec. */
   usdt0Reserve: bigint;
   /**
@@ -1131,6 +1138,7 @@ export function loadConfig(env: Env): Config {
     rifShareLowBps: bps(env, "RIF_SHARE_LOW_BPS", 1500),
     rifShareTargetBps: bps(env, "RIF_SHARE_TARGET_BPS", 2000),
     rifShareHighBps: bps(env, "RIF_SHARE_HIGH_BPS", 2500),
+    railAutoRefill: flag(env, "RAIL_AUTO_REFILL", false),
     usdt0Reserve: fixed(env, "USDT0_RESERVE", "0", USDT0_DECIMALS),
     railSwapSlippageBps: bps(env, "RAIL_SWAP_SLIPPAGE_BPS", 30),
     railUsdrifBatch: fixed(env, "RAIL_USDRIF_BATCH", "100", USDRIF_DECIMALS),

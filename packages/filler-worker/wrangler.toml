@@ -187,7 +187,7 @@ INVENTORY_MIN_PROFIT_USDT0 = "0.02"
 HOURLY_USDT0 = "2000"
 HOURLY_USDRIF = "2000"
 USDRIF_RESERVE = "0"
-REDEEM_SLIPPAGE_BPS = "50"
+# (REDEEM_SLIPPAGE_BPS = "50", its code default, removed 2026-12-03 for RAIL_AUTO_REFILL: 128-binding cap.)
 # 2026-10-14: the RIF in the wallet is now INVENTORY for the RIF rail — never auto-sold.
 # (200 sold any RIF ≥ 200; a huge threshold keeps the old redeem→sell exit off.)
 RIF_SELL_MIN = "1000000000"
@@ -200,20 +200,23 @@ RIF_SELL_MAX_DISCOUNT_BPS = "150"
 #    of RAIL_USDRIF_BATCH (a MoC op costs ~$2.4), or at once below LOW;
 #  • BUY_RIF: makers sell RIF — we pay USD₮0 and keep it, at its replacement cost while RIF is
 #    below the target share, at its MoC exit (mintTP → USDRIF → pool) above.
-# THE BAND: RIF is volatile, so it is a MINORITY of the wallet's value (USD₮0 + USDRIF + RIF at
-# the oracle); buys that would cross HIGH are refused. USDT0_RESERVE is never spent by the rail.
-# NOTHING MOVES IT ON ITS OWN (2026-10-20): RIF moves only with the flow; the operator
-# re-centres it with `scripts/admin.sh rebalance-rif` (the next legs follow on the regular
-# steps until the band is at TARGET). RIF is also a SPOT reserve (below): spot takes RIF
+# THE BAND: RIF's share of the wallet's value (USD₮0 + USDRIF + RIF at the oracle); buys that
+# would cross HIGH are refused. USDT0_RESERVE is never spent by the rail. 2026-12-03: raised from
+# 15/20/25 % to 35/50/65 % — the RIF price risk is accepted so the wallet holds the RIF the
+# redeem solver lends (redemption-backed RIF buys, the grant's M1 KPI), and RAIL_AUTO_REFILL
+# buys it back below LOW on its own (USD₮0 → USDRIF → redeemTP, ~1.3 % under the pools). The
+# SELL side still never runs on its own: above HIGH the operator re-centres with
+# `scripts/admin.sh rebalance-rif` (the next legs follow on the regular steps until TARGET). RIF is also a SPOT reserve (below): spot takes RIF
 # tickets up to SPOT_MAX_TICKET_USD at the pool price, the rail the larger ones.
 SELL_RIF = "1"
 BUY_RIF = "1"
-RIF_SHARE_LOW_BPS = "1500"
-RIF_SHARE_TARGET_BPS = "2000"
-RIF_SHARE_HIGH_BPS = "2500"
+RIF_SHARE_LOW_BPS = "3500"
+RIF_SHARE_TARGET_BPS = "5000"
+RIF_SHARE_HIGH_BPS = "6500"
+RAIL_AUTO_REFILL = "1"
 HOURLY_RIF = "10000"
 RIF_RAIL_HAIRCUT_BPS = "20"
-USDT0_RESERVE = "100"
+USDT0_RESERVE = "50"
 RAIL_SWAP_SLIPPAGE_BPS = "30"
 RAIL_USDRIF_BATCH = "100"
 # SPOT RESERVES (INVENTORY-POLICY §9): tickets ≤ SPOT_MAX_TICKET_USD between any two of
@@ -226,9 +229,10 @@ RAIL_USDRIF_BATCH = "100"
 # (1 + SPOT_BAND_BPS)) spot passes and the ticket is quoted and filled through the DEX route. The operator funds the reserves and re-centres them on demand
 # (`scripts/admin.sh rebalance-spot`: one swap of the first reserve outside its band,
 # token:targetUsd:fee). The USDRIF reserve's band top is left alone by the RIF rail.
-# WRBTC $60 ±50 % (volatile); USDRIF $100 ±100 % (a $1 token: room for two-sided flow);
-# RIF $96 ±25 % (≈ the rail's 15–25 % share band of a ~$480 wallet; shares the rail's pairs).
-SPOT_RESERVES = "0x542fDA317318eBF1d3DEAf76E0b632741A7e677d:60:3000,0x3A15461d8aE0F0Fb5Fa2629e9DA7D66A794a6e37:100:500:10000,0x2AcC95758f8b5F583470ba265EB685a8F45fC9D5:96:3000:2500"
+# WRBTC $60 ±50 % (volatile); USDRIF $100 ±20 % (2026-12-03, was ±100 %: the rail redeems the
+# USDRIF above its top toward the RIF target); RIF $180 ±50 % (≈ the rail's 35–65 % share band
+# of a ~$370 wallet; shares the rail's pairs; the redeem solver may borrow all of it).
+SPOT_RESERVES = "0x542fDA317318eBF1d3DEAf76E0b632741A7e677d:60:3000,0x3A15461d8aE0F0Fb5Fa2629e9DA7D66A794a6e37:100:500:2000,0x2AcC95758f8b5F583470ba265EB685a8F45fC9D5:180:3000:5000"
 SPOT_BAND_BPS = "5000"
 SPOT_MAX_TICKET_USD = "100"
 SPOT_CHARGE_GAS = "150000"

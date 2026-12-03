@@ -727,12 +727,25 @@ describe("the RIF float shared with the funder (the operator EOA)", () => {
     expect((await strategy(chain).rd.funderRif()).note).toMatch(/approve-solver-rif/);
   });
 
-  it("the draw leaves the EOA's spot RIF reserve target untouched", async () => {
+  it("the draw may use the EOA's spot RIF reserve too: one pile, the redemption-backed fill first (2026-12-03)", async () => {
     const c = loadConfig({ ...ENV, SPOT_RESERVES: `${RIF}:100:3000` });
     const { chain } = fakeChain({ funder: ACCOUNT.address, funderRif: 10_000n * E18, funderAllowance: 2n ** 255n });
-    const f = await strategy(chain, {}, 0n, c).rd.funderRif();
-    const keep = (100_000_000n * 10n ** 12n * E18) / PACTP;
-    expect(f).toMatchObject({ keep, available: 10_000n * E18 - keep });
+    expect(await strategy(chain, {}, 0n, c).rd.funderRif()).toMatchObject({ available: 10_000n * E18 });
+    const capped = fakeChain({ funder: ACCOUNT.address, funderRif: 10_000n * E18, funderAllowance: 4_000n * E18 });
+    expect(await strategy(capped.chain, {}, 0n, c).rd.funderRif()).toMatchObject({ available: 4_000n * E18 });
+  });
+
+  it("the loan back to the EOA: min(owed, solver balance), RIF first, nothing below REDEEM_MIN_FILL_USD or with another funder", async () => {
+    const back = await strategy(fakeChain({ funder: ACCOUNT.address, owed: 500n * E18, solverBal: { [RIF.toLowerCase()]: 2_000n * E18 } }).chain).rd.funderReturnCall();
+    expect(back).toMatchObject({ to: SOLVER, token: RIF, amount: 500n * E18 });
+    expect(decodeFunctionData({ abi: INVENTORY_SOLVER_ABI, data: back!.data })).toMatchObject({ functionName: "returnToFunder", args: [RIF, 500n * E18] });
+    // Only USDRIF on the solver: that loan.
+    const usdrif = await strategy(fakeChain({ funder: ACCOUNT.address, owed: 30n * E18, solverBal: { [USDRIF.toLowerCase()]: 80n * E18 } }).chain).rd.funderReturnCall();
+    expect(usdrif).toMatchObject({ token: USDRIF, amount: 30n * E18 });
+    // 50 RIF ≈ $2.4 at MoC's price: below the $5 minimum, not worth a tx yet.
+    expect(await strategy(fakeChain({ funder: ACCOUNT.address, owed: 50n * E18, solverBal: { [RIF.toLowerCase()]: 50n * E18 } }).chain).rd.funderReturnCall()).toBeUndefined();
+    expect(await strategy(fakeChain({ funder: ACCOUNT.address, owed: 0n, solverBal: { [RIF.toLowerCase()]: 2_000n * E18 } }).chain).rd.funderReturnCall()).toBeUndefined();
+    expect(await strategy(fakeChain({ funder: SOLVER, owed: 500n * E18, solverBal: { [RIF.toLowerCase()]: 2_000n * E18 } }).chain).rd.funderReturnCall()).toBeUndefined();
   });
 
   it("approve-solver-rif: one max approval of the solver, then nothing", async () => {

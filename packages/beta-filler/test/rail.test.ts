@@ -212,6 +212,35 @@ describe("the RIF band: RIF stays a minority (15–25 %, target 20 %) of the wal
   });
 });
 
+describe("RAIL_AUTO_REFILL (2026-12-03): the band's BUY side runs on its own, the sell side stays the operator's", () => {
+  const auto = loadConfig({ ...ENV, RAIL_AUTO_REFILL: "1" });
+
+  it("below LOW the regular step buys RIF back to target: the swap, then the redeem", async () => {
+    const bal = wallet(400_000_000n, 0n, 0n);
+    const { sent, chain } = fakeChain(bal);
+    expect(await rebalancer(chain, {}, auto).step()).toMatchObject({ action: "refill", status: "sent" });
+    bal[T.usdt0.toLowerCase()] = 400_000_000n - swapArgs(sent[0]!.data).amountIn;
+    bal[T.usdrif.toLowerCase()] = 80_160_320_641_282_565_130n;
+    expect(await rebalancer(chain, {}, auto).step()).toMatchObject({ action: "redeem", status: "sent" });
+  });
+
+  it("above HIGH, or USDRIF at target: nothing (no mint, no USDRIF → USDT0 drain)", async () => {
+    for (const w of [wallet(300_000_000n, 0n, 2_000n * E18), wallet(300_000_000n, 100n * E18, 1_500n * E18)]) {
+      const { sent, chain } = fakeChain(w);
+      expect(await rebalancer(chain, {}, auto).step()).toBeUndefined();
+      expect(sent).toHaveLength(0);
+    }
+  });
+
+  it("inside the band, or a MoC op in the queue: quiet", async () => {
+    const inside = fakeChain(wallet(330_000_000n, 0n, 875n * E18));
+    expect(await rebalancer(inside.chain, {}, auto).step()).toBeUndefined();
+    const busy = fakeChain(wallet(400_000_000n, 0n, 0n), { head: 7n, count: 9n });
+    expect(await rebalancer(busy.chain, { pendingOp: "8", pendingOpAt: 0 }, auto).step()).toBeUndefined();
+    expect([...inside.sent, ...busy.sent]).toHaveLength(0);
+  });
+});
+
 describe("the RIF band moves only with the flow (2026-10-20): re-centred only by the operator", () => {
   it("the regular step sends nothing, even far outside the band", async () => {
     for (const w of [wallet(400_000_000n, 0n, 0n), wallet(300_000_000n, 0n, 2_000n * E18), wallet(300_000_000n, 120n * E18, 875n * E18)]) {

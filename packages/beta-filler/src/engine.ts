@@ -717,13 +717,28 @@ export class Engine {
     return { status: "sent", tx: r.tx };
   }
 
-  /** One rebalancer step (redeem USDRIF / sell RIF), at most one tx. Inventory strategy only. */
+  /**
+   * One rebalancer step (redeem USDRIF / sell RIF), at most one tx. Inventory strategy only.
+   * First, the redeem solver's loan back to this EOA once MoC has refilled it, so the
+   * wallet the band and the other strategies see holds the RIF again.
+   */
   async rebalanceStep(): Promise<RebalanceOutcome | undefined> {
     if (!this.cfg.strategies.inventory || this.guard.pending) return undefined;
-    const r = await this.rebalancer.step();
+    const r = (await this.returnFunderLoan()) ?? (await this.rebalancer.step());
     if (r) await this.emit({ type: "rebalance", outcome: r });
     if (this.guard.pending) await this.emit({ type: "sent", pending: this.guard.pending });
     return r;
+  }
+
+  /** The redeem solver's `returnToFunder` (./redeem.ts `funderReturnCall`), or `undefined` when nothing is owed. */
+  private async returnFunderLoan(): Promise<RebalanceOutcome | undefined> {
+    const call = await this.redeem?.funderReturnCall();
+    if (!call) return undefined;
+    if (this.cfg.dryRun) return { action: "return", status: "dry-run" };
+    const r = await estimateAndBroadcast(this.chain, this.guard, { to: call.to, data: call.data, kind: "withdraw", strategy: "rebalance", backoffKey: "rebalance:return-to-funder", info: { note: `return ${call.amount} of ${call.token} the redeem solver borrowed` } });
+    if (r.kind === "sent") return { action: "return", status: "sent", tx: r.tx };
+    // Refused (its backoff, the gas cap): the band's step may still run this tick.
+    return r.kind === "failed" ? { action: "return", status: "failed", reason: r.reason } : undefined;
   }
 
   /**

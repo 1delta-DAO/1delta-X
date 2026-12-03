@@ -1152,24 +1152,44 @@ export class RedeemFiller {
 
   /**
    * What the funder can lend a float fill of `token` (RIF or USDRIF) now:
-   * `min(balance − keep, allowance to the solver)`. When the funder is this EOA, `keep` =
-   * its spot reserve's target of that token (RIF at MoC's price, USDRIF at $1), so a draw
-   * never starves the small-ticket reserve. 0 with no funder set.
+   * `min(balance, allowance to the solver)`. The EOA's spot reserve of the token is NOT held
+   * back (2026-12-03): one pile serves both, a redemption-backed fill takes precedence, and
+   * the loan comes back by {@link funderReturnCall} once MoC has refilled the solver. 0 with
+   * no funder set.
    */
-  async funderAvailable(token: Address): Promise<{ funder: Address; available: bigint; balance: bigint; allowance: bigint; keep: bigint; note?: string }> {
+  async funderAvailable(token: Address): Promise<{ funder: Address; available: bigint; balance: bigint; allowance: bigint; note?: string }> {
+    const { chain } = this;
+    const funder = (await chain.pub.readContract({ address: this.solver, abi: INVENTORY_SOLVER_ABI, functionName: "funder" })) as Address;
+    if (lc(funder) === lc(zeroAddress)) return { funder, available: 0n, balance: 0n, allowance: 0n, note: "no funder set" };
+    const [balance, allowance] = await Promise.all([balanceOf(chain, token, funder), allowanceFrom(chain, token, funder, this.solver)]);
+    const available = balance < allowance ? balance : allowance;
+    const note = allowance === 0n && balance > 0n ? "the funder has not approved the solver (approve-solver-rif)" : undefined;
+    return { funder, available, balance, allowance, ...(note ? { note } : {}) };
+  }
+
+  /**
+   * The operator's `returnToFunder` of the first loan the solver can pay back now (RIF, then
+   * USDRIF): `min(owed, balance)`, when this EOA is the funder and the amount is worth at
+   * least REDEEM_MIN_FILL_USD (RIF at MoC's price) — so the redemptions' refills land back
+   * in the one wallet the other strategies and the RIF band see. `undefined` = nothing to return.
+   */
+  async funderReturnCall(): Promise<{ to: Address; data: Hex; token: Address; amount: bigint } | undefined> {
     const { cfg, chain } = this;
     const funder = (await chain.pub.readContract({ address: this.solver, abi: INVENTORY_SOLVER_ABI, functionName: "funder" })) as Address;
-    if (lc(funder) === lc(zeroAddress)) return { funder, available: 0n, balance: 0n, allowance: 0n, keep: 0n, note: "no funder set" };
-    const [balance, allowance] = await Promise.all([balanceOf(chain, token, funder), allowanceFrom(chain, token, funder, this.solver)]);
-    let keep = 0n;
-    const reserve = cfg.policy.spot.reserves.find((r) => lc(r.token) === lc(token));
-    if (reserve && lc(funder) === lc(chain.me)) {
-      keep = lc(token) === lc(cfg.tokens.rif) ? (reserve.targetUsd6 * 10n ** 12n * 10n ** 18n) / (await mocPACtp(chain, cfg)) : reserve.targetUsd6 * 10n ** 12n;
+    if (lc(funder) !== lc(chain.me)) return undefined;
+    for (const token of [cfg.tokens.rif, cfg.tokens.usdrif]) {
+      const [owed, bal] = await Promise.all([
+        chain.pub.readContract({ address: this.solver, abi: INVENTORY_SOLVER_ABI, functionName: "owedToFunder", args: [funder, token] }) as Promise<bigint>,
+        balanceOf(chain, token, this.solver),
+      ]);
+      const amount = owed < bal ? owed : bal;
+      if (amount === 0n) continue;
+      const usd18 = token === cfg.tokens.rif ? (amount * (await mocPACtp(chain, cfg))) / 10n ** 18n : amount;
+      if (usd18 < this.rc.minFillUsd6 * 10n ** 12n) continue;
+      const data = encodeFunctionData({ abi: INVENTORY_SOLVER_ABI, functionName: "returnToFunder", args: [token, amount] });
+      return { to: this.solver, data, token, amount };
     }
-    const free = balance > keep ? balance - keep : 0n;
-    const available = free < allowance ? free : allowance;
-    const note = allowance === 0n && balance > 0n ? "the funder has not approved the solver (approve-solver-rif)" : undefined;
-    return { funder, available, balance, allowance, keep, ...(note ? { note } : {}) };
+    return undefined;
   }
 
   /**
