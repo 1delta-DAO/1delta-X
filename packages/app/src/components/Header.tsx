@@ -21,9 +21,12 @@ interface HeaderProps {
   /** The page on screen: the trading deck or the analytics dashboard. */
   view: AppView;
   onView: (v: AppView) => void;
+  /** The connected address holds a role on our solver contracts: show the operator tab. */
+  solverTab?: boolean;
 }
 
-export type AppView = "trade" | "dashboard";
+/** `solver`: the operator page (#solver), only for an address the solver contracts name. */
+export type AppView = "trade" | "dashboard" | "solver";
 
 function ChainSelect({ chainId, onChange }: { chainId: number; onChange: (id: number) => void }) {
   const [open, setOpen] = useState(false);
@@ -175,7 +178,7 @@ function Connect({
 }
 
 export function Header(props: HeaderProps) {
-  const { chainId, onChainChange, wallet, block, live, theme, onToggleTheme, requestConnect, view, onView } = props;
+  const { chainId, onChainChange, wallet, block, live, theme, onToggleTheme, requestConnect, view, onView, solverTab } = props;
   return (
     <div className="nav">
       <div className="brand">
@@ -192,6 +195,11 @@ export function Header(props: HeaderProps) {
         <button type="button" aria-selected={view === "dashboard"} onClick={() => onView("dashboard")}>
           {t("Dashboard")}
         </button>
+        {solverTab && (
+          <button type="button" aria-selected={view === "solver"} onClick={() => onView("solver")}>
+            Solver
+          </button>
+        )}
       </nav>
       <div className="navspace" />
       <ChainSelect chainId={chainId} onChange={onChainChange} />

@@ -6,6 +6,8 @@ import { createPublicClient, createWalletClient, custom, formatUnits, zeroAddres
 import { BOOK_IS_REMOTE, orderbook } from "./backend/book";
 import type { SignedOrder } from "./backend/api";
 import { Dashboard } from "./components/Dashboard";
+import { SolverAdmin } from "./components/SolverAdmin";
+import { useSolverAdmin } from "./hooks/useSolverAdmin";
 import { Header, type AppView } from "./components/Header";
 import { OrderBook, type BookMarker } from "./components/OrderBook";
 import { OrderForm, type AllowanceView, type Gate, type Receipt } from "./components/OrderForm";
@@ -74,6 +76,11 @@ const STALE_MS = 30_000;
 const HOLD_MARKET_MS = 90_000;
 
 const EMPTY_DEPS: TicketDeps = { bids: [], asks: [], tick: 4, balances: {} };
+
+/** The page a URL hash names: `#dashboard`, `#solver` (the operator page), else the trading deck. */
+function viewOfHash(hash: string): AppView {
+  return hash === "#dashboard" ? "dashboard" : hash === "#solver" ? "solver" : "trade";
+}
 
 function errorText(e: unknown): string {
   return e instanceof Error ? e.message.split("\n")[0]! : String(e);
@@ -639,14 +646,16 @@ export default function App() {
   // until the user signs or sends something (reads go over the public RPC). Every such
   // action, clicked while the wallet is elsewhere, asks the wallet to switch instead.
   const switchFirst = wallet.address && !onChain ? () => void wallet.switchChain(chainId) : null;
-  // The page on screen, kept in the URL hash (#dashboard) so it can be linked and survives a reload.
-  const [view, setView] = useState<AppView>(() => (typeof location !== "undefined" && location.hash === "#dashboard" ? "dashboard" : "trade"));
+  // The page on screen, kept in the URL hash (#dashboard, #solver) so it can be linked and survives a reload.
+  const [view, setView] = useState<AppView>(() => (typeof location !== "undefined" ? viewOfHash(location.hash) : "trade"));
   const showView = useCallback((v: AppView) => {
     setView(v);
-    history.replaceState(null, "", v === "dashboard" ? "#dashboard" : `${location.pathname}${location.search}`);
+    history.replaceState(null, "", v === "trade" ? `${location.pathname}${location.search}` : `#${v}`);
   }, []);
+  // The operator page's roles and balances: read only for a connected wallet; the tab shows only with a role.
+  const solverAdmin = useSolverAdmin(chainId, wallet.address, wallet.provider, onChain);
   useEffect(() => {
-    const onHash = () => setView(location.hash === "#dashboard" ? "dashboard" : "trade");
+    const onHash = () => setView(viewOfHash(location.hash));
     window.addEventListener("hashchange", onHash);
     return () => window.removeEventListener("hashchange", onHash);
   }, []);
@@ -1204,11 +1213,16 @@ export default function App() {
         requestConnect={connectRequest}
         view={view}
         onView={showView}
+        solverTab={solverAdmin.access}
       />
 
       {view === "dashboard" ? (
         <main>
           <Dashboard chainId={chainId} usdOf={usdOf} />
+        </main>
+      ) : view === "solver" ? (
+        <main>
+          <SolverAdmin chainId={chainId} wallet={wallet} admin={solverAdmin} onChain={onChain} />
         </main>
       ) : (
       <main>
