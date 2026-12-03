@@ -287,7 +287,7 @@ configuration calls, all status 1): 4,849,501 gas at 27 Mwei. Read back on chain
 treasury. Deploy, approvals and switch-over: `tasks/34-redeem-solver-v2.md` §8.
 
 v1's RBTC float (0.000191 RBTC) was withdrawn to the operator EOA the same day with
-`packages/solvers/script/withdraw-v1-rbtc.sh --send`.
+`packages/solvers/script/withdraw-v1-rbtc.sh --send` (since replaced by `retire-v1.sh`, which also withdraws tokens and unsets funder and operator`.
 
 ## Read back on mainnet (2026-10-09)
 

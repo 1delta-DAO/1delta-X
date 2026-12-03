@@ -187,7 +187,7 @@ INVENTORY_MIN_PROFIT_USDT0 = "0.02"
 # RBTC_PRICE_USD = "85000"   # optional floor for gas pricing; the higher of it and the WRBTC/USDT0 pool is used
 HOURLY_USDT0 = "2000"
 HOURLY_USDRIF = "2000"
-USDRIF_RESERVE = "0"
+# (USDRIF_RESERVE = "0", its code default, removed 2026-12-03 for REDEEM_SOLVER_VERSION: 128-binding cap.)
 # (REDEEM_SLIPPAGE_BPS = "50", its code default, removed 2026-12-03 for RAIL_AUTO_REFILL: 128-binding cap.)
 # 2026-10-14: the RIF in the wallet is now INVENTORY for the RIF rail — never auto-sold.
 # (200 sold any RIF ≥ 200; a huge threshold keeps the old redeem→sell exit off.)

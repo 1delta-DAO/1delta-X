@@ -145,5 +145,5 @@ The original questions, kept for the record:
 1. ✅ 2026-12-03 (block 9,465,595). Deploy: `FOUNDRY_PROFILE=solvers-deploy forge script packages/solvers/script/DeployRootstockRedeemSolver.s.sol --rpc-url https://public-node.rsk.co --account deployer --sender 0x00001d4754680958E7f8fe42D60842Ebde4Cb30D --legacy --with-gas-price 24406880 --broadcast`, then Sourcify-verify.
 2. Approve v2 from the EOA for RIF, USDRIF and USD₮0: `scripts/admin.sh approve-solver-rif` three times (with v2 configured).
 3. Filler: `REDEEM_SOLVER` = the v2 address, `REDEEM_SOLVER_VERSION = "2"` (replaces the default-valued `USDRIF_RESERVE = "0"` line, 128-binding cap). The app's `#solver` page and dashboard name v2.
-4. Retire v1: revoke the EOA's RIF and USDRIF approvals to `0x8Ebf…2743`, `setFunder(0)`, the owner withdraws its 0.0002 RBTC.
+4. Retire v1 (`packages/solvers/script/retire-v1.sh --send`, after the worker runs v2): withdraw its tokens and RBTC, `setFunder(0)`, `setOperator(EOA, false)`. Originally: revoke the EOA's RIF and USDRIF approvals to `0x8Ebf…2743`, `setFunder(0)`, the owner withdraws its 0.0002 RBTC.
 5. Launch gate D: the quote probe, one gasless fill in the app, the logs, the contract empty.
