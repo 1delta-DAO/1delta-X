@@ -348,10 +348,14 @@ export function encodeFillWithPermitTake(args: {
 }
 
 /**
- * Encode `Settlement.batchFill`. With `minBumpBps` / `takerDatas` (each aligned 1:1
- * with `orders`) this targets the 6-arg overload that floors every order's price;
- * without either, the legacy 4-arg form with no floor. Throws on a length mismatch
- * (the contract reverts `LengthMismatch`).
+ * Encode `Settlement.batchFill`. `minBumpBps` (per-order price floors) and
+ * `takerDatas` each align 1:1 with `orders`; an omitted one defaults to all-zero
+ * floors / empty blobs. Throws on a length mismatch (the contract reverts
+ * `LengthMismatch`).
+ *
+ * Always the 6-arg form — the only one the settler has. (A 4-arg overload existed
+ * on deployments before 2026-12; those carry this form too, so one encoding serves
+ * every deployment.)
  */
 export function encodeBatchFill(args: {
   orders: readonly Order[];
@@ -364,21 +368,13 @@ export function encodeBatchFill(args: {
   const n = args.orders.length;
   if (args.sigs.length !== n || args.fillAmounts.length !== n) throw new Error("encodeBatchFill: LengthMismatch");
   const packed = args.orders.map((o) => packOrder(o)) as never;
-  const rev = args.revertIfIncomplete ?? false;
-  if (args.minBumpBps === undefined && args.takerDatas === undefined) {
-    return encodeFunctionData({
-      abi: SETTLEMENT_ABI,
-      functionName: "batchFill",
-      args: [packed, args.sigs, args.fillAmounts, rev],
-    });
-  }
   const floors = args.minBumpBps ?? new Array<bigint>(n).fill(0n);
   const blobs = args.takerDatas ?? new Array<Hex>(n).fill("0x");
   if (floors.length !== n || blobs.length !== n) throw new Error("encodeBatchFill: LengthMismatch");
   return encodeFunctionData({
     abi: SETTLEMENT_ABI,
     functionName: "batchFill",
-    args: [packed, args.sigs, args.fillAmounts, rev, floors, blobs],
+    args: [packed, args.sigs, args.fillAmounts, args.revertIfIncomplete ?? false, floors, blobs],
   });
 }
 

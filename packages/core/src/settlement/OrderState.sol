@@ -324,8 +324,9 @@ abstract contract OrderState is NonceManager {
         // EIP-170 margin and the flat form measured 98 bytes against it. No second
         // event either — {OrderApprovalRevoked} plus a non-zero `filled` is the same
         // information for an indexer, at no bytecode cost.
-        if (orderApproved[msg.sender][orderHash]) {
-            orderApproved[msg.sender][orderHash] = false;
+        mapping(bytes32 => bool) storage approved = orderApproved[msg.sender];
+        if (approved[orderHash]) {
+            approved[orderHash] = false;
             if (filled[orderHash] != 0) filled[orderHash] = type(uint256).max;
         }
         emit OrderApprovalRevoked(msg.sender, orderHash);

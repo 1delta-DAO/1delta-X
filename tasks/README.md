@@ -27,7 +27,7 @@ is marked `done` in its header and moved to `done/`.
 
 ## Open — smart contracts
 
-Solver items need a solver redeploy; the lens item a lens redeploy. Settlement is untouched by all of them.
+Solver items need a solver redeploy; the lens item a lens redeploy. Settlement is untouched by all of them except 33, which ships with the next (audited) Settlement.
 
 | # | task | layer | severity |
 | --- | --- | --- | --- |
@@ -37,6 +37,7 @@ Solver items need a solver redeploy; the lens item a lens redeploy. Settlement i
 | 19 | [Shapes checker: rule 9 can be satisfied by accident](19-shapes-rule9-gaps.md) | contract (tooling) | low |
 | 20 | [Contract docs drift (solver header, Exactly repay behaviour)](20-contract-docs-drift.md) | contract (docs) | info |
 | 32 | [Beta improvements: redemption-backed USDRIF fills (deploy `RootstockInventorySolver` + filler `redeem` strategy + tx export), RBTC/WRBTC without extra blocks or prompts (pay and receive on every path), open gaps from earlier reviews](32-beta-improvements.md) | contract (deploy) + filler + app + reporting | high (part 1), medium–low (rest) |
+| 33 | [Gasless on-chain cancel: `cancelOrdersWithSig` (audited deployment only). Contract, SDK and book library done on branch `cancel-with-sig`; workers, filler and app open](33-cancel-with-sig.md) | contract (core) + SDK + relay + book + app | feature |
 
 ## Open — backend / frontend
 

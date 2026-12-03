@@ -57,18 +57,39 @@ abstract contract NonceManager {
     ///  not the bare nonce. {rollbackNonces} does not reach nominations at all, since
     ///  a floor would have to exceed 2^255; that is intended (retiring a ladder of
     ///  orders should not revoke a desk's signing key as a side effect).
+    ///
+    ///  THE SAME HAZARD, ONE MORE TIME, FOR RELAYED CANCELS. A signed
+    ///  {Signatures.cancelOrdersWithSig} names ORDER nonces, so no namespace can
+    ///  separate it from the orders it targets — that is its purpose. What keeps an
+    ///  unrelayed one from becoming a kill switch on a LATER order that re-uses the
+    ///  nonce is its `deadline`: it must not outlive the orders it was signed to
+    ///  cancel. See the note on that function.
     uint256 internal constant SIGNER_NONCE_NS = 1 << 255;
 
     /// @notice Cancel a list of the caller's order nonces.
     function cancelOrders(uint256[] calldata noncesToCancel) external {
+        _cancelNonces(msg.sender, noncesToCancel);
+    }
+
+    /// @dev The one loop + event behind both {cancelOrders} (authorized by
+    ///      `msg.sender`) and {Signatures.cancelOrdersWithSig} (authorized by the
+    ///      maker's signature). The caller has ALREADY established that `maker`
+    ///      wants these nonces dead; nothing here checks it.
+    function _cancelNonces(address maker, uint256[] calldata noncesToCancel) internal {
         uint256 len = noncesToCancel.length;
         for (uint256 i; i < len;) {
-            _cancelNonce(msg.sender, noncesToCancel[i]);
+            uint256 nonce;
+            // `i < len`, and the ABI decoder already proved the array is in calldata.
+            /// @solidity memory-safe-assembly
+            assembly {
+                nonce := calldataload(add(noncesToCancel.offset, shl(5, i)))
+            }
+            _cancelNonce(maker, nonce);
             unchecked {
                 ++i;
             }
         }
-        emit OrdersCancelled(msg.sender, noncesToCancel);
+        emit OrdersCancelled(maker, noncesToCancel);
     }
 
     /// @notice Cancel all 256 nonces in `wordIndex` at once.

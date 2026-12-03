@@ -229,22 +229,10 @@ export const SETTLEMENT_ABI = [
   },
   // Many orders, one tx; a failing order is skipped (`success[i] = false`) unless
   // `revertIfIncomplete`. The 4-arg form carries no floor and no taker blob.
-  {
-    type: "function",
-    name: "batchFill",
-    stateMutability: "nonpayable",
-    inputs: [
-      { ...orderArg, name: "orders", type: "tuple[]" },
-      { name: "sigs", type: "bytes[]" },
-      { name: "fillAmounts", type: "uint256[]" },
-      { name: "revertIfIncomplete", type: "bool" },
-    ],
-    outputs: [
-      { name: "fillAmountsOut", type: "uint256[][]" },
-      { name: "success", type: "bool[]" },
-    ],
-  },
-  // Per-order price floors and taker blobs, both aligned 1:1 with `orders`.
+  // The only `batchFill`: per-order price floors and taker blobs, both aligned 1:1
+  // with `orders`. (A 4-arg overload without them exists on Settlements deployed
+  // before 2026-12; it was deleted to pay for `cancelOrdersWithSig`, and this form
+  // is on every deployment, so it is the one the SDK encodes.)
   {
     type: "function",
     name: "batchFill",
@@ -300,6 +288,10 @@ export const SETTLEMENT_ABI = [
   //   cancelOrders(nonces[])     every order carrying any of those nonces.
   //   invalidateNonceWord(word)  256 nonces in one SSTORE.
   //   rollbackNonces(minValid)   every nonce below a watermark, in one SSTORE.
+  //   cancelOrdersWithSig(...)   `cancelOrders`, authorized by the maker's
+  //                              signature and relayed by anyone — the binding
+  //                              cancel for a maker with no gas. See
+  //                              `cancelsig.ts`. Audited deployment onward.
   //   (off-chain)                a signed `SoftCancel` — see `softcancel.ts`.
   //                              Free, but advisory: it evicts from books, it
   //                              does not bind a filler.
@@ -315,6 +307,18 @@ export const SETTLEMENT_ABI = [
     name: "cancelOrders",
     stateMutability: "nonpayable",
     inputs: [{ name: "noncesToCancel", type: "uint256[]" }],
+    outputs: [],
+  },
+  {
+    type: "function",
+    name: "cancelOrdersWithSig",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "maker", type: "address" },
+      { name: "nonces", type: "uint256[]" },
+      { name: "deadline", type: "uint256" },
+      { name: "sig", type: "bytes" },
+    ],
     outputs: [],
   },
   {

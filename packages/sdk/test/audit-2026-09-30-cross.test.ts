@@ -131,12 +131,15 @@ describe("PERIPH-1.v1/v3/v4 — the floor is required and reachable on every ent
     expect((b.args as readonly unknown[]).length).toBe(6);
     expect((b.args as readonly unknown[])[4]).toEqual([7n, 9n]);
     expect((b.args as readonly unknown[])[5]).toEqual(["0x", "0x"]);
-    // Legacy 4-arg form still reachable.
-    const legacy = decodeFunctionData({
+    // No floors, no blobs: still the 6-arg form (the 4-arg overload is gone,
+    // tasks/33), with zeros and empties filled in.
+    const bare = decodeFunctionData({
       abi: SETTLEMENT_ABI,
       data: encodeBatchFill({ orders: [o], sigs: [SIG], fillAmounts: [1n] }),
     });
-    expect((legacy.args as readonly unknown[]).length).toBe(4);
+    expect(bare.args as readonly unknown[]).toHaveLength(6);
+    expect((bare.args as readonly unknown[])[4]).toEqual([0n]);
+    expect((bare.args as readonly unknown[])[5]).toEqual(["0x"]);
     expect(() => encodeBatchFill({ orders: [o], sigs: [SIG], fillAmounts: [1n], minBumpBps: [1n, 2n] })).toThrow(
       /LengthMismatch/,
     );

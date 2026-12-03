@@ -625,7 +625,7 @@ contract AuctionAndExclusivityTest is MockSettlementBase {
         amts[1] = SELL_IN;
 
         vm.prank(solver);
-        (, bool[] memory success) = settlement.batchFill(orders, sigs, amts, false);
+        (, bool[] memory success) = settlement.batchFill(orders, sigs, amts, false, new uint256[](orders.length), new bytes[](orders.length));
         assertTrue(success[0], "soft-exclusivity order filled with override");
         assertFalse(success[1], "hard-exclusivity order skipped");
         assertEq(tB.balanceOf(maker), bumped, "override delivered via batchFill");

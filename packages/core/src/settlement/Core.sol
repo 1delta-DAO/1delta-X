@@ -436,47 +436,30 @@ abstract contract Core is Base {
     ///         false — unless `revertIfIncomplete`, in which case the first
     ///         failure reverts the whole batch. Mirrors 0x's `batchFill*` with
     ///         the `revertIfIncomplete` flag.
+    ///
+    ///         Carries, per order, the filler's `minBumpBps` PRICE FLOOR (exactly
+    ///         {fillUpTo}'s; `0` = none — a floor miss reverts {BumpTooLow} inside
+    ///         that order's self-call, so it is SKIPPED like any other failing order
+    ///         unless `revertIfIncomplete`) and a filler-supplied `takerData` blob
+    ///         (`takerDatas[i]` threads into order `i`'s validators + invariants; see
+    ///         {fill}'s takerData overload for the adversarial/validator-verified
+    ///         rule). Both arrays align 1:1 with `orders`; a filler with neither
+    ///         passes zeros and empty blobs.
     /// @dev    Each fill runs via a `this.fillSelf` self-call so a revert unwinds
     ///         only that order, not the batch. The real filler (`msg.sender`) is
     ///         threaded through, so a skipped order costs the caller nothing and a
     ///         filled one settles against the caller exactly as a direct `fill`.
-    function batchFill(
-        Order[] calldata orders,
-        bytes[] calldata sigs,
-        uint256[] calldata fillAmounts,
-        bool revertIfIncomplete
-    ) external nonReentrant returns (uint256[][] memory fillAmountsOut, bool[] memory success) {
-        uint256 n = orders.length;
-        fillAmountsOut = new uint256[][](n);
-        success = new bool[](n);
-        address filler = msg.sender;
-        for (uint256 i; i < n;) {
-            // Empty takerData — the no-taker-blob path.
-            try this.fillSelf(orders[i], sigs[i], fillAmounts[i], filler, 0, "") returns (uint256[] memory outs) {
-                fillAmountsOut[i] = outs;
-                success[i] = true;
-            } catch {
-                if (revertIfIncomplete) revert BatchFillIncomplete(i);
-            }
-            unchecked {
-                ++i;
-            }
-        }
-    }
-
-    /// @notice {batchFill} overload carrying, per order, the filler's `minBumpBps`
-    ///         PRICE FLOOR (exactly {fillUpTo}'s; `0` = none — a floor miss reverts
-    ///         {BumpTooLow} inside that order's self-call, so it is SKIPPED like any
-    ///         other failing order unless `revertIfIncomplete`) and a filler-supplied
-    ///         `takerData` blob (`takerDatas[i]` threads into order `i`'s validators +
-    ///         invariants; see {fill}'s takerData overload for the
-    ///         adversarial/validator-verified rule). Both arrays align 1:1 with
-    ///         `orders`.
-    /// @dev    Reverts {LengthMismatch} on a misaligned array. The loop is inlined
-    ///         (not shared with the 4-arg overload) to stay under the EVM stack limit
-    ///         without via-IR. BREAKING (audit 2026-09-30 PERIPH-1.v3): replaces the
-    ///         5-arg `(…, takerDatas)` overload, so a batch of orders gets the same
-    ///         filler-side price bound a single {fillUpTo} has.
+    ///
+    ///         Reverts {LengthMismatch} on a misaligned array. BREAKING (audit
+    ///         2026-09-30 PERIPH-1.v3): replaced the 5-arg `(…, takerDatas)`
+    ///         overload, so a batch of orders gets the same filler-side price bound
+    ///         a single {fillUpTo} has.
+    ///
+    ///         THE ONLY `batchFill`. A 4-arg convenience overload (no floors, no
+    ///         taker data) existed until 2026-12; it carried its own copy of the
+    ///         loop and the self-call encoder — 423 bytes of Settlement, measured —
+    ///         for something a caller expresses here with two aligned arrays. It
+    ///         was deleted to pay for {Signatures.cancelOrdersWithSig} (tasks/33).
     function batchFill(
         Order[] calldata orders,
         bytes[] calldata sigs,

@@ -233,7 +233,7 @@ contract OnChainOrderApprovalTest is MockSettlementBase {
         amts[0] = AMOUNT_IN;
 
         vm.prank(solver);
-        (, bool[] memory ok) = settlement.batchFill(orders, sigs, amts, true);
+        (, bool[] memory ok) = settlement.batchFill(orders, sigs, amts, true, new uint256[](orders.length), new bytes[](orders.length));
         assertTrue(ok[0], "approved order settled in batch with empty sig");
         assertEq(tB.balanceOf(address(cm)), AMOUNT_OUT, "batch delivered output");
     }

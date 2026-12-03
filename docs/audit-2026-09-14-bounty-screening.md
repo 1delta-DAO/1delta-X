@@ -134,7 +134,7 @@ NatSpec frames it as "end gasless nomination", but it also clears a *current*
 direct `setOrderSigner(d, T2)` the maker made after signing the stale permit. A
 third party holding the unrelayed permit revokes a live desk key, permissionlessly.
 Over-revoke direction, recoverable by re-nomination. **Fix:** reject a lapsed
-`expiry` outright (`SignerPermitExpired`) instead of normalising, or skip the
+`expiry` outright (`PermitExpired`) instead of normalising, or skip the
 write when a live direct nomination exists.
 
 ### 8 — `SettlementLens` disagrees with the settler on six gates — **FIXED**
@@ -165,7 +165,7 @@ core revert selector through `validateOrder`.
 4. `BridgedOrderInbox` rows keyed by `commitKey(orderHash, beneficiary, token)`; `activate(order, beneficiary)`, one active row per hash (`RowActive`); `settle(hash, beneficiary, token)` non-terminal with cumulative `refunded`; `settleExpired(order, beneficiary)` refunds on the ORDER's deadline; `expiry` = max. **BREAKING** interface.
 5. `Batch._openGated` honours `fillAmounts[i] = type(uint256).max` = the whole remaining anchor. The plain-entry ceiling semantics stay as `docs/proportional-legs.md` documents them (+253 gas refused; `fillUpTo` is the documented route) — a core clamp was built, measured 79–124 bytes over EIP-170 and reverted.
 6. `DolomiteOperatorModule._batch` close reads `getAccountWei` and reverts `WouldBorrow`, with fork tests for both ops.
-7. `setOrderSignerWithSig` reverts `SignerPermitExpired` on `0 < expiry < now` instead of normalising to a revocation.
+7. `setOrderSignerWithSig` reverts `PermitExpired` on `0 < expiry < now` instead of normalising to a revocation.
 8. Lens: reserved-nonce, fill-once (preview + state), delta-verify same-token scan, strict-mode capacity, pre-fund+override, leg reuse, indivisible-item full-fill rule extended to TAKE_FOR, unknown op, proportional zero-balance state — `LensGates.t.sol`, 10 tests.
 
 Settlement runtime after all of it: 24,533 / 24,576.

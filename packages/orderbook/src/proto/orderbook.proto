@@ -126,6 +126,21 @@ message SoftCancel {
   bytes    sig         = 5;
 }
 
+// Maker-signed ON-CHAIN cancel — Settlement.cancelOrdersWithSig, relayable by
+// anyone.
+//
+// sig is EIP-712 over CancelOrders(address maker,uint256[] nonces,
+// uint256 deadline) in the SETTLEMENT domain. MAKER ONLY (EOA key or the maker
+// contract's EIP-1271) — the settler refuses a delegate here. A node evicts this
+// maker's orders on the named nonces at once; any relayer may submit the message
+// so the cancel binds every filler. Binding only once mined.
+message CancelOrders {
+  bytes    maker    = 1;
+  repeated bytes nonces = 2;
+  bytes    deadline = 3;
+  bytes    sig      = 4;
+}
+
 // Cancel-and-replace in one message: retract the named order and admit the
 // replacement atomically. Both halves are independently signed; a node that
 // cannot verify either half applies NEITHER.
@@ -147,11 +162,12 @@ message OrderList {
 }
 
 // WebSocket stream envelope from a centralized backend to a thin client.
-// SNAPSHOT (orders) on connect, then live ADD / CANCEL / REPLACE.
+// SNAPSHOT (orders) on connect, then live ADD / CANCEL / REPLACE / ONCHAIN_CANCEL.
 message StreamMessage {
-  uint32        kind    = 1; // 0 SNAPSHOT, 1 ADD, 2 CANCEL, 3 REPLACE
+  uint32        kind    = 1; // 0 SNAPSHOT, 1 ADD, 2 CANCEL, 3 REPLACE, 4 ONCHAIN_CANCEL
   repeated      OrderAnnounce orders = 2;
   OrderAnnounce order   = 3;
   SoftCancel    cancel  = 4;
   OrderReplace  replace = 5;
+  CancelOrders  onchainCancel = 6;
 }

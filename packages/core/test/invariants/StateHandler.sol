@@ -1448,6 +1448,57 @@ contract StateHandler is MockSettlementBase {
         _close(before);
     }
 
+    /// @dev The RELAYED nonce cancel — {doCancelNonces} authorized by the maker's
+    ///      signature and submitted by anyone (tasks/33). The allowlist is the whole
+    ///      assertion: only the SIGNING maker's two bits may move. Every other permit
+    ///      is signed by the wrong key, and a forged one must write nothing — the
+    ///      relayer's row and every other maker's row are watched and NOT allowlisted,
+    ///      so a cancel that landed on the wrong bitmap is a diff.
+    function doCancelWithSig(uint256 makerSeed, uint256 c0Seed, uint256 c1Seed, uint256 relayerSeed) external {
+        uint256 m = makerSeed % N_MAKERS;
+        uint256 c0 = c0Seed % N_COORDS;
+        uint256 c1 = c1Seed % N_COORDS;
+        bool forged = relayerSeed % 2 == 1;
+        uint256 deadline = block.timestamp + 1 days;
+
+        uint256[] memory before = _snap();
+        if (!forged) {
+            _allow(_iBit(m, c0));
+            _allow(_iBit(m, c1));
+        }
+
+        uint256[] memory ns = new uint256[](2);
+        ns[0] = _coord(c0);
+        ns[1] = _coord(c1);
+        bytes32 digest = keccak256(
+            abi.encodePacked(
+                "\x19\x01",
+                settlement.DOMAIN_SEPARATOR(),
+                keccak256(
+                    abi.encode(
+                        keccak256("CancelOrders(address maker,uint256[] nonces,uint256 deadline)"),
+                        makers[m],
+                        keccak256(abi.encodePacked(ns)),
+                        deadline
+                    )
+                )
+            )
+        );
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(forged ? 0xBADBAD : makerPks[m], digest);
+
+        vm.prank(_actor(relayerSeed));
+        try settlement.cancelOrdersWithSig(makers[m], ns, deadline, abi.encodePacked(r, s, v)) {
+            ++noncesCancelled;
+            if (forged) _rec(F_CANCEL, "a forged cancel permit wrote a maker's bitmap, maker", m);
+            if (!settlement.isNonceCancelled(makers[m], ns[0]) || !settlement.isNonceCancelled(makers[m], ns[1])) {
+                _rec(F_CANCEL, "cancelOrdersWithSig left a nonce live, coord", c0);
+            }
+        } catch {
+            if (!forged) _rec(F_CANCEL, "a correctly signed cancel permit was refused, maker", m);
+        }
+        _close(before);
+    }
+
     /// @dev The rollback floor. Bounded to 0..3 so it retires part of the book without
     ///      permanently sterilising every maker (nonces 3 and 7 stay reachable) — the
     ///      floor is monotonic, so one unbounded call would end the run's fill coverage.

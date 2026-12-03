@@ -134,7 +134,7 @@ contract DelegateRevocationResurrectTest is Test, DeployedBytecode {
         bytes memory permitB = _signPermit(delegate, block.timestamp - 1, nonceB, deadline);
 
         vm.prank(relayer);
-        vm.expectRevert(Signatures.SignerPermitExpired.selector);
+        vm.expectRevert(Signatures.PermitExpired.selector);
         settlement.setOrderSignerWithSig(maker, delegate, block.timestamp - 1, nonceB, deadline, permitB);
     }
 
@@ -177,7 +177,7 @@ contract DelegateRevocationResurrectTest is Test, DeployedBytecode {
         // The relayer sits on the permit until the nomination it carries has lapsed.
         vm.warp(block.timestamp + 2 hours);
         vm.prank(relayer);
-        vm.expectRevert(Signatures.SignerPermitExpired.selector);
+        vm.expectRevert(Signatures.PermitExpired.selector);
         settlement.setOrderSignerWithSig(maker, delegate, shortExpiry, nonce, deadline, permit);
 
         assertEq(settlement.orderSignerExpiry(maker, delegate), live, "the live nomination is untouched");
@@ -228,7 +228,7 @@ contract DelegateRevocationResurrectTest is Test, DeployedBytecode {
 
         vm.warp(block.timestamp + 59 minutes);
         vm.prank(relayer);
-        vm.expectRevert(Signatures.SignerPermitExpired.selector);
+        vm.expectRevert(Signatures.PermitExpired.selector);
         settlement.setOrderSignerWithSig(maker, delegate, shortExpiry, nonce, deadline, stale);
         assertEq(settlement.orderSignerExpiry(maker, delegate), year, "the live nomination stands");
     }

@@ -49,17 +49,24 @@ abstract contract Signatures is OrderState {
     ///      and `nonce | SIGNER_NONCE_NS` would be two distinct signed permits
     ///      sharing one coordinate.
     error SignerPermitNonceMalformed();
-    /// @dev {setOrderSignerWithSig} was presented past its `deadline`. Declared here
-    ///      rather than reusing {Base.OrderExpired} because {Base} sits ABOVE this
-    ///      layer — and because the two mean different things: an expired order
-    ///      versus an expired nomination permit.
-    error SignerPermitExpired();
+    /// @dev A relayed maker permit — {setOrderSignerWithSig} or {cancelOrdersWithSig}
+    ///      — was presented past its `deadline` (or, for a nomination, is stale: see
+    ///      the extend-only rule there). ONE error for both because both go through
+    ///      the one gate, {_verifyPermit}. Declared here rather than reusing
+    ///      {Base.OrderExpired} because {Base} sits ABOVE this layer — and because
+    ///      the two mean different things: an expired order versus an expired permit.
+    error PermitExpired();
 
     /// @dev EIP-712 type for a RELAYED delegate nomination. Independent of the
     ///      `Order` type, so adding it leaves the order typehash — and the golden
     ///      hash — untouched.
     bytes32 private constant _ORDER_SIGNER_TYPEHASH =
         keccak256("OrderSignerPermit(address maker,address signer,uint256 expiry,uint256 nonce,uint256 deadline)");
+
+    /// @dev EIP-712 type for a RELAYED nonce cancel ({cancelOrdersWithSig}).
+    ///      Independent of the `Order` type as well.
+    bytes32 private constant _CANCEL_ORDERS_TYPEHASH =
+        keccak256("CancelOrders(address maker,uint256[] nonces,uint256 deadline)");
 
     constructor() {
         _CACHED_CHAIN_ID = block.chainid;
@@ -182,15 +189,26 @@ abstract contract Signatures is OrderState {
         uint256 deadline,
         bytes calldata sig
     ) external {
-        if (block.timestamp > deadline) revert SignerPermitExpired();
         // The coordinate must be the delegate's own. See {SignerPermitNonceMalformed}:
         // this is the line that turns "revocation is final" from a caller discipline
         // into a property of the contract.
         if (nonce >> 8 != uint256(uint160(signer))) revert SignerPermitNonceMalformed();
         // The digest binds the BARE `nonce` — the maker signs what they always
-        // signed, so no tooling changes.
-        bytes32 digest =
-            _hashTypedData(keccak256(abi.encode(_ORDER_SIGNER_TYPEHASH, maker, signer, expiry, nonce, deadline)));
+        // signed, so no tooling changes. `keccak256(abi.encode(TYPEHASH, maker,
+        // signer, expiry, nonce, deadline))`, built past the free-memory pointer
+        // without allocating (−34 B, measured).
+        bytes32 structHash = _ORDER_SIGNER_TYPEHASH;
+        /// @solidity memory-safe-assembly
+        assembly {
+            let m := mload(0x40)
+            mstore(m, structHash)
+            mstore(add(m, 0x20), maker)
+            mstore(add(m, 0x40), signer)
+            mstore(add(m, 0x60), expiry)
+            mstore(add(m, 0x80), nonce)
+            mstore(add(m, 0xa0), deadline)
+            structHash := keccak256(m, 0xc0)
+        }
         // The bitmap, however, is read and written at the RESERVED coordinate — see
         // the namespace note above. Derived ONCE and reused, so the check and the
         // consume cannot drift apart. (Measured: folding it into the local costs 7
@@ -201,8 +219,9 @@ abstract contract Signatures is OrderState {
         // same coordinate.)
         nonce |= NonceManager.SIGNER_NONCE_NS;
         if (_isNonceCancelled(maker, nonce)) revert NonceCancelled();
-        // Against `maker` ONLY — see the no-re-delegation note above.
-        SignatureVerification.verify(sig, digest, maker);
+        // Deadline, then the signature — against `maker` ONLY, see the
+        // no-re-delegation note above and {_verifyPermit}.
+        _verifyPermit(structHash, deadline, maker, sig);
         _cancelNonce(maker, nonce); // consume before the write; nothing external runs here
         // A LAPSED NOMINATION IS REFUSED, NOT NORMALISED. The direct setter reads a
         // past `expiry` as a revocation ({OrderState.setOrderSigner}); this path used
@@ -227,9 +246,88 @@ abstract contract Signatures is OrderState {
         // ({OrderState._setOrderSigner}), so no unrelayed LONGER permit can undo a
         // direct wind-down afterwards (audit 2026-09-30 X-DIFF-CORE-3).
         if (expiry != 0 && (expiry < block.timestamp || expiry < orderSignerExpiry[maker][signer])) {
-            revert SignerPermitExpired();
+            revert PermitExpired();
         }
         _setOrderSigner(maker, signer, expiry);
+    }
+
+    /// @notice {NonceManager.cancelOrders} authorized by a SIGNATURE instead of
+    ///         `msg.sender`, so a maker with no gas can cancel on-chain — the
+    ///         binding cancel for the audience the gasless-order flow serves, who
+    ///         could otherwise only soft-cancel (advisory) or revoke a whole token
+    ///         allowance (every order paying in it). Anyone may relay it.
+    ///
+    ///  GRIEF-PROOF BY CONSTRUCTION. The bitmap written is `maker`'s, and the
+    ///  signature is verified against `maker`: a signature can only ever cancel the
+    ///  signer's own coordinates. That is why this is by NONCE and not by order
+    ///  hash — `filled[hash]` is one global slot, and without the `Order` in
+    ///  calldata nothing would tie a signed hash to its signer.
+    ///
+    ///  MAKER ONLY, through the shared verifier (EOA, EIP-1271, EIP-7702) — the same
+    ///  rule and the same gate ({_verifyPermit}) as {setOrderSignerWithSig}. A
+    ///  nominated delegate cannot sign this.
+    ///
+    ///  NO NONCE OF ITS OWN, BECAUSE IT IS IDEMPOTENT: a replay re-sets set bits and
+    ///  re-emits the event. What bounds it instead is the `deadline`, and that bound
+    ///  is load-bearing:
+    ///
+    ///  ⚠ THE DEADLINE MUST NOT OUTLIVE THE ORDERS IT TARGETS. Nonce allocators
+    ///  re-use a nonce whose order expired unfilled (the bit is still clear). An
+    ///  unrelayed cancel for that nonce is then a latent, third-party-triggerable
+    ///  kill switch on the NEXT order to carry it — the failure
+    ///  {NonceManager.SIGNER_NONCE_NS} removed for nominations. Sign
+    ///  `deadline <= max(deadline of the targeted orders)`: past that point the
+    ///  orders are dead anyway and the cancel can no longer land. The SDK builder
+    ///  enforces this; the contract cannot (it never sees the orders).
+    ///
+    ///  A RELAYER CAN FILL BEFORE IT RELAYS. Holding the cancel does not stop
+    ///  anyone, the relayer included, from filling the order first — at the maker's
+    ///  own signed terms, as any fill is. The cancel binds from the block it lands.
+    ///
+    ///  Nonces in the reserved half (bit 255) are accepted: cancelling a nomination
+    ///  coordinate is the maker's own intent, exactly as with
+    ///  `cancelOrders([nonce | SIGNER_NONCE_NS])`.
+    ///
+    /// @param maker    whose nonces are cancelled, and who must have signed.
+    /// @param nonces   the nonces to cancel; every order of `maker` carrying one of
+    ///                 them (a bracket shares one) becomes unfillable.
+    /// @param deadline unix time after which this cancel may no longer be relayed.
+    function cancelOrdersWithSig(address maker, uint256[] calldata nonces, uint256 deadline, bytes calldata sig)
+        external
+    {
+        // `keccak256(abi.encode(TYPEHASH, maker, keccak256(abi.encodePacked(nonces)), deadline))`
+        // — EIP-712 hashes an array as the hash of its packed 32-byte elements —
+        // built past the free-memory pointer without allocating (−31 B against the
+        // compiler's encoder, measured).
+        bytes32 structHash = _CANCEL_ORDERS_TYPEHASH;
+        /// @solidity memory-safe-assembly
+        assembly {
+            let m := mload(0x40)
+            let n := shl(5, nonces.length)
+            calldatacopy(m, nonces.offset, n)
+            n := keccak256(m, n)
+            mstore(m, structHash)
+            mstore(add(m, 0x20), maker)
+            mstore(add(m, 0x40), n)
+            mstore(add(m, 0x60), deadline)
+            structHash := keccak256(m, 0x80)
+        }
+        _verifyPermit(structHash, deadline, maker, sig);
+        _cancelNonces(maker, nonces);
+    }
+
+    /// @dev THE gate for a relayed maker permit: not past its `deadline`, and signed
+    ///      by `maker` over `structHash` in this settler's domain. Shared by
+    ///      {setOrderSignerWithSig} and {cancelOrdersWithSig} so the two cannot
+    ///      drift apart on who may sign.
+    ///
+    ///  ⚠ Against `maker` ONLY, through the SHARED verifier
+    ///  ({SignatureVerification.verify}) — never {_verifySignature}, whose delegated
+    ///  branch would let a delegate appoint delegates or cancel as the maker. Do not
+    ///  "simplify" this into `_verifySignature`.
+    function _verifyPermit(bytes32 structHash, uint256 deadline, address maker, bytes calldata sig) private view {
+        if (block.timestamp > deadline) revert PermitExpired();
+        SignatureVerification.verify(sig, _hashTypedData(structHash), maker);
     }
 
     /// @dev Authorize `orderHash` for `expected` (the order's maker). Either the

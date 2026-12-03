@@ -28,7 +28,7 @@ contract ReentrantMakerModule is IMakerModule {
     }
 
     function makeOnBehalf(address, uint256, bytes calldata) external override {
-        settlement.batchFill(new Order[](0), new bytes[](0), new uint256[](0), false);
+        settlement.batchFill(new Order[](0), new bytes[](0), new uint256[](0), false, new uint256[](0), new bytes[](0));
     }
 }
 
@@ -41,7 +41,7 @@ contract ReentrantCallback {
     }
 
     function reenter() external {
-        settlement.batchFill(new Order[](0), new bytes[](0), new uint256[](0), false);
+        settlement.batchFill(new Order[](0), new bytes[](0), new uint256[](0), false, new uint256[](0), new bytes[](0));
     }
 }
 
@@ -512,7 +512,7 @@ contract SettlementGuardsTest is MockSettlementBase {
         amts[1] = AMOUNT_IN;
 
         vm.prank(solver);
-        (, bool[] memory success) = settlement.batchFill(orders, sigs, amts, false);
+        (, bool[] memory success) = settlement.batchFill(orders, sigs, amts, false, new uint256[](orders.length), new bytes[](orders.length));
 
         assertTrue(success[0], "exclusive filler filled own order");
         assertFalse(success[1], "non-exclusive order skipped, not reverted");

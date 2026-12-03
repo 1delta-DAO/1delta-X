@@ -4,6 +4,8 @@ pragma solidity ^0.8.28;
 import {Test} from "forge-std/Test.sol";
 
 import {Order} from "@core/settlement/Structs.sol";
+import {Settlement} from "@core/settlement/Settlement.sol";
+import {Permit3} from "@core/permit3/Permit3.sol";
 import {DutchAuction} from "@core/settlement/DutchAuction.sol";
 import {Proportional} from "@core/settlement/Proportional.sol";
 import {IOrderValidator} from "@core/interfaces/IOrderValidator.sol";
@@ -425,5 +427,45 @@ contract EncodingGoldenTest is Test {
         // Same bytes, wrong filler: the head's [0:20] is what the module compares.
         vm.expectRevert(CosignedQuotePriceModule.QuoteNotForFiller.selector);
         m.bump(bytes32(0), address(0), address(0xBAD), 0, 0, 0, "", "", takerData);
+    }
+
+    // ──────────────────── signed on-chain cancel (tasks/33) ────────────────────
+
+    /// @dev The SDK's `CancelOrders` struct hash and its `cancelOrdersWithSig`
+    ///      calldata, against the real settler. The fixture's `maker` is the
+    ///      well-known anvil account #1, so this side can sign: the SDK's struct
+    ///      hash goes under THIS settler's domain, and the SDK-encoded arguments are
+    ///      replayed with that signature. It only lands if `Signatures.sol` derives
+    ///      the same struct hash from those arguments — typestring, field order and
+    ///      the array-member encoding all at once.
+    function test_cancelOrdersWithSig_sdkStructHashAndCalldata() public {
+        uint256 pk = 0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d;
+        address maker = _addr(".cancelSig.maker");
+        assertEq(vm.addr(pk), maker, "fixture maker is the known test key");
+        Settlement settlement = new Settlement(address(new Permit3()));
+
+        bytes memory data = _bytes(".cancelSig.calldata");
+        assertEq(bytes4(data), settlement.cancelOrdersWithSig.selector, "SDK selector");
+        // Drop the selector in place, then decode the SDK's arguments.
+        bytes memory args;
+        assembly ("memory-safe") {
+            args := add(data, 4)
+            mstore(args, sub(mload(data), 4))
+        }
+        (address m, uint256[] memory nonces, uint256 deadline,) = abi.decode(args, (address, uint256[], uint256, bytes));
+        assertEq(m, maker, "maker arg");
+        assertEq(nonces.length, 2, "two nonces");
+        assertEq(nonces[0], _uint(".cancelSig.nonceA"), "nonce order kept");
+        assertEq(nonces[1], _uint(".cancelSig.nonceB"), "nonce order kept");
+        assertEq(deadline, _uint(".cancelSig.deadline"), "deadline arg");
+
+        bytes32 digest = keccak256(
+            abi.encodePacked("\x19\x01", settlement.DOMAIN_SEPARATOR(), vm.parseJsonBytes32(json, ".cancelSig.structHash"))
+        );
+        (uint8 v, bytes32 r, bytes32 s) = vm.sign(pk, digest);
+        vm.warp(deadline - 1);
+        settlement.cancelOrdersWithSig(m, nonces, deadline, abi.encodePacked(r, s, v));
+        assertTrue(settlement.isNonceCancelled(maker, nonces[0]), "first nonce cancelled");
+        assertTrue(settlement.isNonceCancelled(maker, nonces[1]), "second nonce cancelled");
     }
 }

@@ -500,7 +500,7 @@ contract RoundingSequenceTest is MockSettlementBase {
         sigs[0] = sig;
         amts[0] = ask;
         vm.prank(solver);
-        (uint256[][] memory outs, bool[] memory ok) = settlement.batchFill(os, sigs, amts, true);
+        (uint256[][] memory outs, bool[] memory ok) = settlement.batchFill(os, sigs, amts, true, new uint256[](os.length), new bytes[](os.length));
         assertTrue(ok[0], "batch slice filled");
         return outs[0];
     }
@@ -518,7 +518,7 @@ contract RoundingSequenceTest is MockSettlementBase {
         }
         _snapshot();
         vm.prank(solver);
-        (uint256[][] memory outs, bool[] memory ok) = settlement.batchFill(os, sigs, asks, true);
+        (uint256[][] memory outs, bool[] memory ok) = settlement.batchFill(os, sigs, asks, true, new uint256[](os.length), new bytes[](os.length));
         for (uint256 s; s < k; s++) {
             assertTrue(ok[s], "batch slice filled");
             _F += asks[s];

@@ -21,6 +21,17 @@ export function cancelTopic(chainId: number, settlement: Address): string {
 }
 
 /**
+ * Signed ON-CHAIN cancel topic (`Settlement.cancelOrdersWithSig` messages). Its own
+ * topic for the reason {@link replaceTopic} has one: a subscriber decodes exactly
+ * one message type per topic. It is also the public relay feed — anyone reading
+ * it holds everything needed to submit the cancel, so the operator's relayer is
+ * never the only path to a binding cancel.
+ */
+export function onchainCancelTopic(chainId: number, settlement: Address): string {
+  return `/1delta/1/cancels-onchain-${chainId}-${settlement.toLowerCase()}/proto`;
+}
+
+/**
  * Cancel-and-replace topic. Its own topic, not a second frame kind on the order
  * topic: a `Book` subscribes the order topic to the ANNOUNCE decoder only, so a
  * replace published there was decoded as a garbage announce and dropped by every
@@ -36,15 +47,17 @@ export function rfqTopic(chainId: number, settlement: Address): string {
   return `/1delta/1/rfq-${chainId}-${settlement.toLowerCase()}/proto`;
 }
 
-/** The three topics a `Book` subscribes to for a given deployment. */
+/** The topics a `Book` subscribes to for a given deployment (`onchainCancels` only with an `onchainCancelVerifier`). */
 export function topicsFor(cfg: Pick<OrderbookConfig, "chainId" | "settlement">): {
   orders: string;
   cancels: string;
   replaces: string;
+  onchainCancels: string;
 } {
   return {
     orders: orderTopic(cfg.chainId, cfg.settlement),
     cancels: cancelTopic(cfg.chainId, cfg.settlement),
     replaces: replaceTopic(cfg.chainId, cfg.settlement),
+    onchainCancels: onchainCancelTopic(cfg.chainId, cfg.settlement),
   };
 }

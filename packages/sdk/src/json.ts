@@ -1,6 +1,7 @@
 import { isAddress, type Address, type Hex } from "viem";
 
 import type { Erc2612Permit } from "./erc2612";
+import type { CancelOrders } from "./cancelsig";
 import type { SoftCancel } from "./softcancel";
 import type { CurvePoint, Item, LegIn, LegOut, Order, Validator } from "./types";
 
@@ -181,6 +182,12 @@ export interface SignedSoftCancelJson {
   sig: Hex;
 }
 
+/** A maker-signed on-chain cancel (`cancelOrdersWithSig`) as it travels in JSON. */
+export interface SignedCancelOrdersJson {
+  cancel: CancelOrders;
+  sig: Hex;
+}
+
 function uint8(v: unknown, path: string): number {
   if (typeof v !== "number" || !Number.isInteger(v) || v < 0 || v > 0xff) fail(path, "expected a uint8 number");
   return v;
@@ -248,6 +255,26 @@ export function softCancelFromJson(v: unknown): SignedSoftCancelJson {
     expiry: uint256(c.expiry, "cancel.expiry"),
   };
   return { cancel, sig: bytes(o.sig, "body.sig") };
+}
+
+/**
+ * `{ cancel: { maker, nonces, deadline }, sig }` → the orderbook's `SignedCancelOrders`
+ * — the body of a relay's `POST /cancels/onchain`. Throws {@link JsonBodyError}.
+ */
+export function cancelOrdersFromJson(v: unknown): SignedCancelOrdersJson {
+  const o = object(v, "body", ["cancel", "sig"]);
+  const c = object(o.cancel, "cancel", ["maker", "nonces", "deadline"]);
+  const cancel: CancelOrders = {
+    maker: address(c.maker, "cancel.maker"),
+    nonces: array(c.nonces, "cancel.nonces").map((n, i) => uint256(n, `cancel.nonces[${i}]`)),
+    deadline: uint256(c.deadline, "cancel.deadline"),
+  };
+  return { cancel, sig: bytes(o.sig, "body.sig") };
+}
+
+/** A {@link CancelOrders} as the plain JSON value {@link cancelOrdersFromJson} accepts under `cancel`. */
+export function cancelOrdersToJson(c: CancelOrders): Record<string, unknown> {
+  return { maker: c.maker, nonces: c.nonces.map((n) => n.toString()), deadline: c.deadline.toString() };
 }
 
 /**

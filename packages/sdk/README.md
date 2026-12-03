@@ -251,7 +251,8 @@ pnpm test       # vitest (golden hash + sign/recover + calldata round-trips)
 
 ## Cancelling and amending
 
-Five granularities, four on-chain and one free. Pick the narrowest that expresses
+Six granularities: four on-chain transactions, one signed message that a relayer
+lands on-chain, and one free advisory message. Pick the narrowest that expresses
 the intent — cancelling *by nonce* is bulk, and a nonce may be shared by several
 orders.
 
@@ -261,12 +262,21 @@ import {
   encodeCancelOrders,      // every order carrying these nonces (bulk)
   encodeInvalidateNonceWord, // 256 nonces, one SSTORE
   encodeRollbackNonces,    // everything below a watermark, one SSTORE
+  cancelOrdersGasless,     // signed, relayed on-chain by anyone — binding, no gas for the maker
+  encodeCancelOrdersWithSig, // ...the relayer's calldata for it
   softCancelOrders,        // free, off-chain, signed — advisory
   amendOrder,              // cancel-and-replace, as one gesture
 } from "@1delta-x/sdk";
 
 // Free retraction: one EIP-712 signature retires a whole quote set.
 const { cancel, sig } = await softCancelOrders(maker, maker.address, [h1, h2, h3], dep);
+
+// Binding cancel without gas: sign, hand to a book or relayer. Maker's own key only
+// (a delegate cannot sign it). The deadline defaults to min(latest order expiry,
+// now + 1 h) and may never outlive the targeted orders; treat the nonces as burned
+// from the moment you sign. Not on the Rootstock beta Settlement.
+const signed = await cancelOrdersGasless(maker, maker.address, [orderA, orderB], dep);
+const relayTx = encodeCancelOrdersWithSig(signed.cancel, signed.sig);
 
 // Re-price: a replacement on a fresh nonce + a signed retraction of the old one.
 const { order, sig: orderSig, replaces, cancel: c, cancelSig } =

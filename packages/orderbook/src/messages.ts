@@ -1,4 +1,4 @@
-import type { Erc2612Permit, Order, PermitBatch, SoftCancel } from "@1delta-x/sdk";
+import type { CancelOrders, Erc2612Permit, Order, PermitBatch, SoftCancel } from "@1delta-x/sdk";
 import type { Address, Hex } from "viem";
 
 /**
@@ -43,6 +43,26 @@ export interface OrderAnnounce {
 export interface SignedSoftCancel {
   cancel: SoftCancel;
   /** EIP-712 signature by the maker, a delegate, or the maker contract (1271). */
+  sig: Hex;
+}
+
+/**
+ * Maker-signed ON-CHAIN cancel — `Settlement.cancelOrdersWithSig`, relayable by
+ * anyone. The binding counterpart of {@link SignedSoftCancel} for a maker with no
+ * gas, and it does both jobs with one signature: a book that receives it evicts
+ * that maker's orders on the named nonces at once (as a soft cancel would), and
+ * any relayer can submit it so the cancel binds every filler.
+ *
+ * `sig` is EIP-712 over the SDK's `CancelOrders` struct in the SETTLEMENT domain.
+ * MAKER ONLY: the settler refuses a delegate's signature here, so books do too.
+ *
+ * ⚠ BINDING ONLY ONCE MINED. Until it lands, anyone holding a targeted order can
+ * still fill it at the maker's signed terms. A relayer that fills is bound by its
+ * own intake rule, not by this message.
+ */
+export interface SignedCancelOrders {
+  cancel: CancelOrders;
+  /** EIP-712 signature by the maker (EOA key, or the maker contract's 1271). */
   sig: Hex;
 }
 

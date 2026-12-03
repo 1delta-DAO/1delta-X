@@ -342,6 +342,11 @@ X-TOKENS-5, now reached through item code as well as token hooks. Delta-verify
 attribution needs the recipient snapshot taken after those items; the prototype does
 this.
 
+**Update 2026-12-03: the `batchFill` lever is spent.** The 4-arg overload was
+removed to pay for `cancelOrdersWithSig` ([tasks/33](../tasks/33-cancel-with-sig.md)).
+Settlement is 24,329 B (247 free). The third mode would now need about 220 B from
+somewhere else.
+
 **Recommendation:** do not add it to the audited rollout by default. `matchSettle`
 already fills every acyclic shape with zero capital. Native-out, the busiest item shape,
 avoids items entirely through `NativeBalance`. Revisit once item-bearing volume makes

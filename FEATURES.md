@@ -73,7 +73,7 @@ All in [`Core.sol`](packages/core/src/settlement/Core.sol) /
 | `fillWithCallback(...)` | Solver callback in two positions: `PreDelivery` (works for any order) or `PostInputs` (item-free; just-in-time liquidity out of the fill's own proceeds). |
 | `fillWithPermit(order, batch, sig, fillAmount, minBumpBps, takerData)` | Fill with a Permit3 batch bound to the order hash as a witness — no prior on-chain approval needed. One 6-argument entry since 2026-09-30. A partial first fill can be continued past `batch.deadline` (a spent permit nonce is a verified no-op). |
 | `fillWithPermitTake(order, permitTake, sig, fillAmount, minBumpBps)` | One-shot signed TAKE transfer as the order's authorization. |
-| `batchFill(...)` | Several independent single-order fills in one transaction; the `takerDatas` overload carries a per-order `minBumpBps` array. |
+| `batchFill(...)` | Several independent single-order fills in one transaction, each with its own `minBumpBps` price floor and `takerData` blob (two arrays aligned with `orders`; zeros and empty blobs for none). The only overload: the 4-arg convenience form was removed to pay for `cancelOrdersWithSig`. |
 | `fillSelf(...)` | The `onlySelf` trampoline `batchFill` calls for each order (it is NOT a maker self-fill entry; external callers use `fill` / `fillUpTo`). |
 | `fillUpTo(...)` | Aggregator/router integration entry. Clamps to remaining size (race-tolerant; **except** a Proportional order, whose request is never trimmed — pass `type(uint256).max` or it reverts `OverFill`) and returns full both-sides accounting `(delta, received, paid)`; `recipient` redirects payment only, never authority. `minBumpBps` is the filler's price floor on the resolved decay bump (`0` = off; quote it via `SettlementLens.previewBump`) — one scalar guards every leg because leg prices are monotone in the shared bump; reverts `BumpTooLow` below it. The same floor exists on `fillWithPermit`, `fillWithPermitTake` and `batchFill`; plain `fill` has none. `type(uint256).max` resolves to the remainder on every entry, and a fill module may not return more than the filler asked for (`OverFill`). |
 | `matchSettle(MatchPlan)` | Netted N-order settlement — see [§6](#6-netted-settlement-matchsettle). |
@@ -85,7 +85,7 @@ All in [`Core.sol`](packages/core/src/settlement/Core.sol) /
 orders until `expiry`; `setOrderSignerWithSig(...)` does the same from a relayed
 EIP-712 permit, for makers with no gas. See [§8](#8-authority-and-security-model).
 
-**Cancellation** — five granularities, four authoritative and one free:
+**Cancellation** — six granularities, five authoritative and one advisory:
 
 | Primitive | Scope | Binds a filler? |
 |---|---|---|
@@ -93,6 +93,7 @@ EIP-712 permit, for makers with no gas. See [§8](#8-authority-and-security-mode
 | `cancelOrders(nonces[])` ([`NonceManager.sol`](packages/core/src/settlement/NonceManager.sol)) | every order carrying any of those nonces (bulk) | ✅ |
 | `invalidateNonceWord(word)` | 256 nonces in one SSTORE | ✅ |
 | `rollbackNonces(minValid)` | everything below a watermark, one SSTORE | ✅ |
+| signed `CancelOrders` → `cancelOrdersWithSig` ([`Signatures.sol`](packages/core/src/settlement/Signatures.sol), [`cancelsig.ts`](packages/sdk/src/cancelsig.ts)) | every order carrying those nonces, **zero gas for the maker**, relayed by anyone (audited deployment onward) | ✅ once relayed |
 | signed `SoftCancel` ([`softcancel.ts`](packages/sdk/src/softcancel.ts)) | any set of hashes, **zero gas** | ❌ advisory |
 
 `cancelOrder` is gas-free on the hot path: it parks `filled` at the
@@ -100,7 +101,10 @@ EIP-712 permit, for makers with no gas. See [§8](#8-authority-and-security-mode
 compare. The soft cancel is EIP-712 in the Settlement domain — deployment-bound,
 batched, and verified under the same signer set an order is (EOA / EIP-1271 /
 delegate). It evicts from books; it does not stop a filler that already holds the
-order. See [docs/soft-cancel.md](docs/soft-cancel.md).
+order. The signed on-chain cancel is the binding one for a maker with no gas: maker
+only, by nonce (so a signature can only reach its signer's orders), bounded by a
+deadline that must not outlive the orders it targets. See
+[docs/soft-cancel.md](docs/soft-cancel.md).
 
 ---
 

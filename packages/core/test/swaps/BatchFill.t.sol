@@ -45,7 +45,7 @@ contract BatchFillTest is MockSettlementBase {
         (Order[] memory orders, bytes[] memory sigs, uint256[] memory amounts) = _batch(3);
 
         vm.prank(solver);
-        (, bool[] memory success) = settlement.batchFill(orders, sigs, amounts, false);
+        (, bool[] memory success) = settlement.batchFill(orders, sigs, amounts, false, new uint256[](orders.length), new bytes[](orders.length));
 
         assertTrue(success[0] && success[1] && success[2], "all filled");
         assertEq(tA.balanceOf(solver), AMOUNT_IN * 3, "solver got all tokenIn");
@@ -59,7 +59,7 @@ contract BatchFillTest is MockSettlementBase {
         // amounts[2] full
 
         vm.prank(solver);
-        settlement.batchFill(orders, sigs, amounts, false);
+        settlement.batchFill(orders, sigs, amounts, false, new uint256[](orders.length), new bytes[](orders.length));
         assertEq(tA.balanceOf(solver), AMOUNT_IN / 2 + AMOUNT_IN / 4 + AMOUNT_IN, "sum of partials");
     }
 
@@ -72,7 +72,7 @@ contract BatchFillTest is MockSettlementBase {
         settlement.cancelOrders(nonces);
 
         vm.prank(solver);
-        (, bool[] memory success) = settlement.batchFill(orders, sigs, amounts, false);
+        (, bool[] memory success) = settlement.batchFill(orders, sigs, amounts, false, new uint256[](orders.length), new bytes[](orders.length));
 
         assertTrue(success[0], "0 filled");
         assertFalse(success[1], "1 skipped (cancelled)");
@@ -89,7 +89,7 @@ contract BatchFillTest is MockSettlementBase {
 
         vm.prank(solver);
         vm.expectRevert(abi.encodeWithSelector(Base.BatchFillIncomplete.selector, 1));
-        settlement.batchFill(orders, sigs, amounts, true);
+        settlement.batchFill(orders, sigs, amounts, true, new uint256[](orders.length), new bytes[](orders.length));
     }
 
     function test_batchFill_revertIfIncomplete_revertsOnPartialShortfall() public {
@@ -101,13 +101,13 @@ contract BatchFillTest is MockSettlementBase {
 
         vm.prank(solver);
         vm.expectRevert(abi.encodeWithSelector(Base.BatchFillIncomplete.selector, 0));
-        settlement.batchFill(orders, sigs, amounts, true); // amounts[0] = full > remaining
+        settlement.batchFill(orders, sigs, amounts, true, new uint256[](orders.length), new bytes[](orders.length)); // amounts[0] = full > remaining
     }
 
     function test_batchFill_revertIfIncomplete_happy() public {
         (Order[] memory orders, bytes[] memory sigs, uint256[] memory amounts) = _batch(3);
         vm.prank(solver);
-        (, bool[] memory success) = settlement.batchFill(orders, sigs, amounts, true);
+        (, bool[] memory success) = settlement.batchFill(orders, sigs, amounts, true, new uint256[](orders.length), new bytes[](orders.length));
         assertTrue(success[0] && success[1] && success[2], "all filled, no revert");
     }
 

@@ -1,21 +1,23 @@
 import { buildSoftCancel, signSoftCancel as signSoftCancelTyped, type Deployment, type Order, type SoftCancel, type TypedDataSigner } from "@1delta-x/sdk";
 import type { Hex } from "viem";
 
-import type { CancelVerifier } from "./cancels";
+import type { CancelVerifier, OnchainCancelVerifier } from "./cancels";
 import type { OrderbookConfig } from "./config";
-import type { OrderAnnounce, OrderReplace, SignedSoftCancel } from "./messages";
+import type { OrderAnnounce, OrderReplace, SignedCancelOrders, SignedSoftCancel } from "./messages";
 import {
   decodeOrderAnnounce,
   decodeOrderList,
   decodeOrderReplace,
+  decodeCancelOrders,
   decodeSoftCancel,
+  encodeCancelOrders,
   decodeStreamMessage,
   encodeOrderAnnounce,
   encodeOrderReplace,
   encodeSoftCancel,
 } from "./proto/codec";
 import { StreamKind } from "./proto/schema";
-import { cancelTopic, orderTopic, replaceTopic } from "./topics";
+import { cancelTopic, onchainCancelTopic, orderTopic, replaceTopic } from "./topics";
 import type { MessageHandler, Transport, Unsubscribe } from "./transport";
 
 /**
@@ -85,6 +87,7 @@ export class HttpTransport implements Transport {
   private readonly orders: string;
   private readonly cancels: string;
   private readonly replaces: string;
+  private readonly onchainCancels: string;
   private readonly wsFactory: WSFactory;
   private readonly doFetch: typeof fetch;
   private readonly maxHistoryPages: number;
@@ -97,6 +100,7 @@ export class HttpTransport implements Transport {
     this.orders = orderTopic(opts.config.chainId, opts.config.settlement);
     this.cancels = cancelTopic(opts.config.chainId, opts.config.settlement);
     this.replaces = replaceTopic(opts.config.chainId, opts.config.settlement);
+    this.onchainCancels = onchainCancelTopic(opts.config.chainId, opts.config.settlement);
     const g = globalThis as { WebSocket?: new (url: string) => WSLike; fetch?: typeof fetch };
     const WS = opts.webSocket ?? (g.WebSocket ? (url: string) => new g.WebSocket!(url) : undefined);
     if (!WS) throw new Error("no WebSocket available — pass options.webSocket");
@@ -109,7 +113,11 @@ export class HttpTransport implements Transport {
 
   async publish(topic: string, payload: Uint8Array): Promise<void> {
     const path =
-      topic === this.orders ? "/orders" : topic === this.cancels ? "/cancels" : topic === this.replaces ? "/replaces" : undefined;
+      topic === this.orders ? "/orders"
+      : topic === this.cancels ? "/cancels"
+      : topic === this.replaces ? "/replaces"
+      : topic === this.onchainCancels ? "/cancels/onchain"
+      : undefined;
     if (!path) throw new Error(`HttpTransport: unsupported topic ${topic}`);
     const res = await this.doFetch(`${this.baseUrl}${path}`, {
       method: "POST",
@@ -190,6 +198,8 @@ export class HttpTransport implements Transport {
       this.fanout(this.orders, encodeOrderAnnounce(msg.order));
     } else if (msg.kind === StreamKind.CANCEL) {
       this.fanout(this.cancels, encodeSoftCancel(msg.cancel));
+    } else if (msg.kind === StreamKind.ONCHAIN_CANCEL) {
+      this.fanout(this.onchainCancels, encodeCancelOrders(msg.onchainCancel));
     } else {
       // A replace goes out WHOLE, on the replace topic only. It used to be split
       // onto the order and cancel topics too, and a `Book` (which subscribes all
@@ -229,6 +239,9 @@ export interface AnnounceVerifier {
 /** What {@link OrderbookClient.subscribeCancels} needs to authenticate a cancel — a {@link CancelVerifier} fits. */
 export type SoftCancelVerifier = Pick<CancelVerifier, "verify">;
 
+/** What {@link OrderbookClient.subscribeOnchainCancels} needs — an {@link OnchainCancelVerifier} fits. */
+export type OnchainCancelMessageVerifier = Pick<OnchainCancelVerifier, "verify">;
+
 /**
  * Thin, ergonomic wrapper over any {@link Transport} + a deployment config. This
  * is the SDK surface a maker dApp or filler instantiates; swapping
@@ -261,6 +274,54 @@ export class OrderbookClient {
 
   async cancelOrder(cancel: SignedSoftCancel): Promise<void> {
     await this.transport.publish(this.cancels, encodeSoftCancel(cancel));
+  }
+
+  private get onchainCancels(): string {
+    return onchainCancelTopic(this.config.chainId, this.config.settlement);
+  }
+
+  /**
+   * Publish a maker-signed ON-CHAIN cancel (SDK `cancelOrdersGasless`). Books that
+   * receive it evict the maker's orders on those nonces immediately; relayers
+   * submit `cancelOrdersWithSig` so it binds every filler.
+   */
+  async cancelOrdersOnchain(cancel: SignedCancelOrders): Promise<void> {
+    await this.transport.publish(this.onchainCancels, encodeCancelOrders(cancel));
+  }
+
+  /**
+   * Signed on-chain cancels — the RELAY FEED. Everything needed to submit
+   * `Settlement.cancelOrdersWithSig` is in the message (SDK
+   * `encodeCancelOrdersWithSig(c.cancel, c.sig)`), so any third party can land a
+   * maker's cancel; no single relayer is the only path.
+   *
+   * ⚠ UNVERIFIED BY DEFAULT, like {@link subscribeCancels}. Pass
+   * `opts.verifier` to receive only cancels signed by their `maker` — a relayer
+   * that skips it pays gas for transactions that revert.
+   */
+  async subscribeOnchainCancels(
+    onCancel: (c: SignedCancelOrders) => void,
+    opts?: { verifier?: OnchainCancelMessageVerifier },
+  ): Promise<Unsubscribe> {
+    const verifier = opts?.verifier;
+    return this.transport.subscribe(this.onchainCancels, (b) => {
+      let c: SignedCancelOrders;
+      try {
+        c = decodeCancelOrders(b);
+      } catch {
+        return; /* skip undecodable frame */
+      }
+      if (!verifier) {
+        onCancel(c);
+        return;
+      }
+      void verifier.verify(c).then(
+        (v) => {
+          if (v.ok && v.maker?.toLowerCase() === c.cancel.maker.toLowerCase()) onCancel(c);
+        },
+        () => undefined,
+      );
+    });
   }
 
   /**
