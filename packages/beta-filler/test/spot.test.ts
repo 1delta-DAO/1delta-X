@@ -114,11 +114,11 @@ const host = (): SpotHost & { skips: string[] } => {
   };
 };
 
-function spot(chain: never) {
+function spot(chain: never, d: typeof deps & { permitInFill?: (e: never) => boolean } = deps) {
   const budget = new Budget({ [SPOT_BUDGET_KEY]: cfg.policy.spot.hourlyUsd6 });
   const guard = new Guard(cfg.gas);
   guard.register("inventory", budget);
-  return { s: new SpotFiller(cfg, chain, budget, guard, new GasRatios(cfg.gas.defaultReceiptRatioPpm), deps), budget, guard };
+  return { s: new SpotFiller(cfg, chain, budget, guard, new GasRatios(cfg.gas.defaultReceiptRatioPpm), d), budget, guard };
 }
 
 describe("spot config and pairs", () => {
@@ -357,6 +357,18 @@ describe("gasless makers (2026-10-20): spot relays the maker's ERC-2612 permit, 
     const ok = fakeChain({ [WRBTC.toLowerCase()]: 6n * 10n ** 14n }, { received: 20_000_000n, paid: tight });
     expect(await spot(ok.chain).s.fill(host(), entry(order(USD0, 20_000_000n, WRBTC, tight)) as never, USD0, WRBTC)).toMatchObject({ status: "pending" });
     expect(t.sent).toHaveLength(0);
+  });
+
+  it("no relay when the redeem solver v2 carries the permit in its own fill (2026-12-03, order 0x63a9…f059)", async () => {
+    const paid = 193n * 10n ** 12n;
+    const { sent, chain } = fakeChain({ [WRBTC.toLowerCase()]: 6n * 10n ** 14n }, { received: 20_000_000n, paid });
+    const h = host();
+    const e = { ...entry(order(USD0, 20_000_000n, WRBTC, paid)), fillPermit: permit };
+    const out = await spot(chain, { ...deps, permitInFill: () => true }).s.fill(h, e as never, USD0, WRBTC, permit);
+    expect(out).toMatchObject({ status: "skipped" });
+    expect(out.rest).toBeUndefined(); // re-tried each tick: the redeem strategy may still pass on it
+    expect(h.skips[0]).toMatch(/redeem solver v2.*no relay/);
+    expect(sent).toHaveLength(0);
   });
 });
 

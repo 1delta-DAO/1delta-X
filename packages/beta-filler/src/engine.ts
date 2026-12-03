@@ -234,7 +234,7 @@ export class Engine {
     const route = this.route;
     const dexQuote = route ? (a: Address, b: Address, n: bigint) => route.dexQuote(a, b, n) : undefined;
     if (this.filler && route && cfg.policy.spot.reserves.length > 0) {
-      this.spot = new SpotFiller(cfg, chain, this.budget, this.guard, this.gasRatios, { dexQuote: dexQuote!, dexQuoteFee: (a, b, n) => route.dexQuoteFee(a, b, n), nativeToToken: (w, t) => route.nativeToToken(w, t) });
+      this.spot = new SpotFiller(cfg, chain, this.budget, this.guard, this.gasRatios, { dexQuote: dexQuote!, dexQuoteFee: (a, b, n) => route.dexQuoteFee(a, b, n), nativeToToken: (w, t) => route.nativeToToken(w, t), permitInFill: (e) => this.redeem?.carriesPermit(e) ?? false });
       this.filler.attachSpot(this.spot);
     }
     this.rebalancer = new Rebalancer(cfg, chain, log, this.guard, { ...(state.rebalance ?? {}) }, mark, dexQuote);

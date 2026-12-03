@@ -52,6 +52,11 @@ export interface SpotDeps {
   dexQuoteFee(tokenIn: Address, tokenOut: Address, amountIn: bigint): Promise<{ amount: bigint; feePpm: number } | undefined>;
   /** RBTC wei → `token` units at the route's reference price (routeFiller.ts `nativeToToken`). */
   nativeToToken(wei: bigint, token: Address): Promise<bigint | undefined>;
+  /**
+   * Whether another strategy fills this gasless order with the permit INSIDE its fill
+   * (the redeem solver v2): then spot never relays the permit in a tx of its own.
+   */
+  permitInFill?(entry: BookEntry): boolean;
 }
 
 /** What the spot path needs from the inventory Filler it runs inside. */
@@ -324,6 +329,9 @@ export class SpotFiller {
     }
 
     // 3b. A gasless maker: relay the permit (its own tx); the fill follows once it is mined.
+    // Not when the redeem solver v2 takes the order: it runs the permit in its own fill,
+    // one tx, and a relay here would only hand it an already-funded order a block later.
+    if (permit && this.deps.permitInFill?.(entry)) return host.skip(orderHash, "spot: the redeem solver v2 fills this gasless order with the permit in the fill (no relay)");
     if (permit) return this.relayPermit(host, order, orderHash, permit, gasPrice);
 
     // 4. Settlement may pull what we pay: the maximum, once (chain.ts `maxApprovalSpender`).

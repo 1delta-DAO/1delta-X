@@ -27,7 +27,7 @@ import { broadcast, type Guard, type PendingTx, type Resolution } from "./guard"
 import type { BookEntry } from "./intake";
 import { capFillAmount, exclusivityFor, fillOnceBlocker, fmtUnits, isDeltaVerify as isDeltaVerifyOrder, isFixedPrice, plainShape, type Verdict } from "./policy";
 import type { PricedCandidate } from "./quote";
-import { recheckAtMs } from "./recheck";
+import { isAuctionNotStarted, recheckAtMs } from "./recheck";
 import { sanitize } from "./sanitize";
 
 /**
@@ -344,6 +344,11 @@ export class RedeemFiller {
     return (entry.state?.fillableAmount ?? 0n) > 0n && this.classify(entry).ok;
   }
 
+  /** v2 runs a gasless maker's permit inside the fill: no other strategy should relay it. */
+  carriesPermit(entry: BookEntry): boolean {
+    return this.rc.v2 && entry.fillPermit !== undefined && this.accepts(entry);
+  }
+
   /** The reason this strategy last gave for not taking `orderHash` (its pair only). */
   fallbackReason(orderHash: string): string | undefined {
     return this.fallbacks.get(lc(orderHash));
@@ -379,6 +384,9 @@ export class RedeemFiller {
       if (blocked) return { ...this.fallback(orderHash, blocked.reason), final: blocked.global };
       return await this.tryFill(entry);
     } catch (e) {
+      // The latest block predates the auction's start (blocks lag the wall clock): try the
+      // next tick, no backoff. A backoff here hands a fresh order to the other strategies.
+      if (isAuctionNotStarted(e)) return { orderHash, status: "skipped", reason: "auction not started at the latest block", strategy: "redeem" };
       // Nothing was sent (a sent tx is handled inside tryFill): a short strategy-scoped
       // backoff, and the order falls through to the next strategy (not `final`).
       this.guard.onSimFail(orderHash, "redeem", Date.now());

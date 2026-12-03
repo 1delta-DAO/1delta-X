@@ -553,6 +553,31 @@ describe("v2 (REDEEM_SOLVER_VERSION=2, task 34): one fill entry, payouts from th
     expect(getAddress(permits[0]!.owner)).toBe(getAddress(e.announce.order.maker));
   });
 
+  it("AuctionNotStarted in the simulation: a skip for the next tick, no backoff (2026-12-03, order 0x63a9…f059)", async () => {
+    const { w, chain } = fakeChain({ ...world, preview: { received: 100_000_000n, paid: 2_000n * E18 }, quoteIn: 100_400_000_000_000_000_000n });
+    const pub = (chain as unknown as { pub: { call: () => Promise<unknown> } }).pub;
+    const call = pub.call;
+    pub.call = async () => {
+      throw Object.assign(new Error("RPC Request failed."), { cause: { data: "0xeffaea80" } });
+    };
+    const { rd, guard } = strategy(chain, {}, 0n, v2);
+    const e = entry(rifOrder(USD0, 100_000_000n, 2_000n * E18));
+    expect(await rd.consider(e as never)).toMatchObject({ status: "skipped", reason: "auction not started at the latest block" });
+    expect(guard.admit(e.orderHash, "redeem", Date.now())).toBeUndefined();
+    pub.call = call;
+    expect(await rd.consider(e as never)).toMatchObject({ status: "pending" });
+    expect(w.sent).toHaveLength(1);
+  });
+
+  it("carriesPermit: v2 claims a gasless order of its pairs, so spot does not relay it", () => {
+    const permit = { token: USD0, spender: getAddress(v2.settlement), value: 100_000_000n, nonce: 0n, deadline: 2n ** 40n, v: 27, r: `0x${"11".repeat(32)}` as Hex, s: `0x${"22".repeat(32)}` as Hex };
+    const { chain } = fakeChain(world);
+    const e = entry(rifOrder(USD0, 100_000_000n, 2_000n * E18));
+    expect(strategy(chain, {}, 0n, v2).rd.carriesPermit({ ...e, fillPermit: permit } as never)).toBe(true);
+    expect(strategy(chain, {}, 0n, v2).rd.carriesPermit(e as never)).toBe(false);
+    expect(strategy(chain, {}, 0n, cfg).rd.carriesPermit({ ...e, fillPermit: permit } as never)).toBe(false); // v1 relays its own
+  });
+
   it("a USDRIF sell: USD₮0 drawn from the EOA, the maker's USDRIF redeemed in the fill", async () => {
     const { w, chain } = fakeChain({ ...world, preview: { received: 100n * E18, paid: 99_600_000n } });
     expect(await strategy(chain, {}, 99_750_000n, v2).rd.consider(entry(order(100n * E18, 99_600_000n)) as never)).toMatchObject({ status: "pending" });
