@@ -307,7 +307,8 @@ capacity only; the app still signs whichever quote is best.
 | 10 | **This page was stale.** It said "the solver never needs funding" and described a band that no longer matched the config. | Funding decisions were made from wrong docs. | Fixed (this update). |
 | 11 | The app printed a max approval as a 78-digit number. | Unreadable approval line. | Fixed (8fcf0d0): "unlimited WRBTC approved". |
 
-**What to check before deploying any filler contract in future:**
+**The full checklist is now the [fill-path launch gate](../../docs/fill-path-launch-gate.md)**
+(every new fill path, before "done"). In short:
 - Which balances does each payout come from, and can the EOA lend every one of them?
 - Who can move funds out (operator or owner key)?
 - Which alert fires when that balance is zero?

@@ -68,6 +68,9 @@ the exec fee paid from its RBTC float. It has fork tests and an audit suite, but
      RIF is sold from the contract (see B.4).
    _Script ready: `RootstockSolverSetup.configure` in `packages/solvers/script/DeployRootstockInventorySolver.s.sol` (`setupTokenApproval(USDT0)` is done by the constructor; no MoC approval is needed — each redemption `forceApprove`s its `qTP`; no sell route: option (a))._
 6. [ ] Fund it: a USDT0 float moved from the EOA, and an RBTC float for exec fees
+   _**2026-12-03: deployed 2026-12-01 with this step open (`FUND_*` = 0), and the EOA's
+   approvals never sent. Nothing filled for two days. Part 1 is "deployed, not live" until
+   the [fill-path launch gate](../docs/fill-path-launch-gate.md) passes.**_
    (≈ 0.0000089 RBTC per op at today's basefee, so a few hundred ops' worth is dust).
    _Script ready: `FUND_USDT0` / `FUND_RBTC_WEI` on the deploy script (default 0)._
 7. [ ] Add the address and config to `docs/deployment-rootstock-beta.md`.

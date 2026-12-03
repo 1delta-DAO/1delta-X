@@ -4,6 +4,11 @@ One numbered file per task (`NN-slug.md`), each with a status / package / severi
 source / opened header and Problem → Change → Acceptance sections. A finished task
 is marked `done` in its header and moved to `done/`.
 
+**A task that adds or changes a fill path** (a solver contract, a filler strategy, a route)
+is done only after the [fill-path launch gate](../docs/fill-path-launch-gate.md) passes:
+a real ticket, placed the way the app places it by default, filled through that path on
+mainnet. A merge or a deploy alone is not done.
+
 ## Done (2026-10-06)
 
 | # | task | kind | status |
