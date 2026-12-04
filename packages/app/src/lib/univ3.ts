@@ -262,20 +262,32 @@ export function buildLadder(pool: PoolLiquidity, opts: LadderOptions): Ladder {
     return { price: cost / size, size, start: display(near), end: display(near === lo ? hi : lo) };
   };
 
+  // The walk stops at the spread edge (raw pool price × (1 ± maxSpread)), and a range
+  // that crosses it is cut there. Uncut, a wide range is ONE rung whose average lies far
+  // past the edge, and the filter below drops all of its depth: a pool holding only a
+  // full-range position showed no book at all (Sushi RIF/WRBTC, 2026-12-04).
+  const SCALE = 10n ** 12n;
+  const capUp = (sqrtP * BigInt(Math.floor(Math.sqrt(1 + maxSpread) * 1e12))) / SCALE;
+  const capDown = maxSpread >= 1 ? 0n : (sqrtP * BigInt(Math.ceil(Math.sqrt(1 - maxSpread) * 1e12))) / SCALE;
+
   // Rungs the price passes through going up, starting from the partial range the
   // current price sits inside.
   const upward: Rung[] = [];
   for (let i = at; i < ticks.length - 1 && upward.length < maxRungs; i++) {
     const lo = i === at ? sqrtP : ticks[i].sqrtPrice;
-    const rung = priceOf(lo, ticks[i + 1].sqrtPrice, liquidity[i], lo);
+    const cut = ticks[i + 1].sqrtPrice > capUp;
+    const rung = priceOf(lo, cut ? capUp : ticks[i + 1].sqrtPrice, liquidity[i], lo);
     if (rung) upward.push(rung);
+    if (cut) break;
   }
 
   const downward: Rung[] = [];
   for (let i = at; i >= 0 && downward.length < maxRungs; i--) {
     const hi = i === at ? sqrtP : ticks[i + 1].sqrtPrice;
-    const rung = priceOf(ticks[i].sqrtPrice, hi, liquidity[i], hi);
+    const cut = ticks[i].sqrtPrice < capDown;
+    const rung = priceOf(cut ? capDown : ticks[i].sqrtPrice, hi, liquidity[i], hi);
     if (rung) downward.push(rung);
+    if (cut) break;
   }
 
   const mid = baseIsToken0

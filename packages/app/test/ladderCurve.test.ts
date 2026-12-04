@@ -142,3 +142,36 @@ describe("the book's mid is the marginal touch", () => {
     expect(book.mid).toBeCloseTo(83306.15, 6);
   });
 });
+
+describe("a range wider than the spread is cut at the edge (2026-12-04, Sushi RIF/WRBTC)", () => {
+  /** Only a full-range position: one range per side, both ends far past any spread. */
+  const fullRange = (): PoolLiquidity => ({
+    ...wide(),
+    ticks: [
+      { index: -887220, sqrtPrice: getSqrtRatioAtTick(-887220), liquidityNet: 10n ** 24n },
+      { index: 887220, sqrtPrice: getSqrtRatioAtTick(887220), liquidityNet: -(10n ** 24n) },
+    ],
+  });
+
+  it("one rung per side, from the touch to the 20 % edge, instead of an empty book", () => {
+    const l = buildLadder(fullRange(), { baseIsToken0: true, maxRungs: 90, maxSpread: 0.2 });
+    expect(l.bids).toHaveLength(1);
+    expect(l.asks).toHaveLength(1);
+    expect(l.bids[0]!.start).toBeCloseTo(1, 9);
+    expect(l.bids[0]!.end).toBeCloseTo(0.8, 6);
+    expect(l.asks[0]!.end).toBeCloseTo(1.2, 6);
+    // Size = what the curve holds between the touch and the edge: L·(1/√0.8 − 1) of token0 down.
+    expect(l.bids[0]!.size).toBeCloseTo(1e6 * (1 / Math.sqrt(0.8) - 1), 0);
+  });
+
+  it("inverted orientation still yields both sides", () => {
+    const l = buildLadder(fullRange(), { baseIsToken0: false, maxRungs: 90, maxSpread: 0.2 });
+    expect(l.bids.length).toBe(1);
+    expect(l.asks.length).toBe(1);
+  });
+
+  it("ranges inside the spread are untouched", () => {
+    const a = buildLadder(wide(), { baseIsToken0: true, maxRungs: 5, maxSpread: 1 });
+    expect(a.asks[0]!.end).toBeCloseTo(1.0001 ** 6000, 9);
+  });
+});
