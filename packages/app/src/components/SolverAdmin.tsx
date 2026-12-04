@@ -258,6 +258,14 @@ function Grants({ view, busy, send }: { view: SolverView; busy: boolean; send: (
                     revoke
                   </button>
                 )}
+                {!view.owner && g.allowance < UNLIMITED && (
+                  <span className="capnote dim">
+                    owner {view.ownerAddress ? shortHex(view.ownerAddress, 6, 4) : "?"} only ·{" "}
+                    <button type="button" className="linkbtn" onClick={() => void navigator.clipboard?.writeText(grantCall(solver, g.grant, maxUint256).data)}>
+                      copy calldata
+                    </button>
+                  </span>
+                )}
               </td>
             </tr>
           ))}
