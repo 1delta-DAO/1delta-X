@@ -286,6 +286,22 @@ configuration calls, all status 1): 4,849,501 gas at 27 Mwei. Read back on chain
 `RootstockRedeemSetup.defaults()`. Holds nothing by design; the operator EOA is the only
 treasury. Deploy, approvals and switch-over: `tasks/34-redeem-solver-v2.md` §8.
 
+**MOC fee float (2026-12-04).** MoC takes its 0.2 % mint/redeem fee in MOC, at a third off,
+when the op's SENDER (this solver, never the funder EOA) holds MOC and has approved MoC's core;
+otherwise in RIF. 307.93 MOC was moved here from the operator EOA. The constructor grants RIF
+and USDRIF to the core but not MOC, so the owner sends `execute(MOC, approve(core, max))`:
+`packages/solvers/script/ApproveRedeemSolverMocFee.s.sol` (`--account deployer`; `AMOUNT=0`
+revokes), or the app's `#solver` page connected as the owner. Neither the solver's sweep nor
+the filler's `sweepToFunder` moves MOC.
+
+**Roles: operator ≠ owner is a known pain point (noted 2026-12-04).** Every solver here has the
+deployer keystore `0x00001d47…b30D` as owner and the hot filler EOA `0xcafe…083a` as operator
+and funder. Owner-only maintenance (grants, `execute`, `withdraw`, `setFunder`) therefore
+cannot be done from the operator wallet the team works in day to day, including on the
+`#solver` page; each such step needs the deployer keystore and a forge script or `cast`. Revisit
+the role split for the next deploy. Trade-off to weigh: making the hot key the owner as well
+means a leaked filler key could withdraw and reconfigure, not only fill.
+
 v1's RBTC float (0.000191 RBTC) was withdrawn to the operator EOA the same day with
 `packages/solvers/script/withdraw-v1-rbtc.sh --send` (since replaced by `retire-v1.sh`, which also withdraws tokens and unsets funder and operator).
 
