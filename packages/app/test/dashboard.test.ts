@@ -162,6 +162,13 @@ describe("dashboard backing", () => {
     expect(backingOf(30, fill("0x00000000000000000000000000000000000000bb", "USDRIF", "USD₮0"))).toBe("other");
   });
 
+  it("the redeem solver v2 (2026-12-03) backs and names its fills like v1, one row with it", () => {
+    const V2 = "0x4f3a17eae5c9d0f5a8cdeb45365edd00556dba9a";
+    expect(backingOf(30, fill(V2, "USD₮0", "RIF"))).toBe("redemption");
+    expect(backingOf(30, fill(V2, "RIF", "USD₮0"))).toBe("mint");
+    expect(fillerName(30, V2)).toBe(fillerName(30, REDEEM));
+  });
+
   it("states the redemption-backed volume apart", () => {
     const fills = [
       toDashFill(30, wire(order("sell", 11n), 40n * 10n ** 18n, T0, { solver: REDEEM }), usd),

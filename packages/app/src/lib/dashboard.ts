@@ -163,6 +163,8 @@ const FILLERS: Record<number, Record<string, { name: string; backing: "moc" | "i
     "0x48dbdc43507767bd51ec0af2cb9bfa5e35b332f1": { name: "1delta solver v2", backing: "route" },
     // RootstockInventorySolver (task 32): its fills carry a Money on Chain redeem or mint.
     "0x8ebfd8ee6736b5797d77b1b5b22ebe7b668e2743": { name: msg("1delta redeem solver (Money on Chain)"), backing: "moc" },
+    // RootstockRedeemSolver, redeem solver v2 (task 34, live 2026-12-03): same backing, same name.
+    "0x4f3a17eae5c9d0f5a8cdeb45365edd00556dba9a": { name: msg("1delta redeem solver (Money on Chain)"), backing: "moc" },
   },
 };
 
