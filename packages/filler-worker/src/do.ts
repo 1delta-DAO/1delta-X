@@ -175,6 +175,7 @@ const SYMBOLS: Record<string, string> = {
   "0xaf368c91793cb22739386dfcbbb2f1a9e4bcbebf": "USDT",
   "0x74c9f2b00581f1b11aa7ff05aa9f608b7389de67": "USDC.e",
   "0xf4d27c56595ed59b66cc7f03cff5193e4bd74a61": "RIFP",
+  "0x9ac7fe28967b30e3a4e6e03286d715b42b453d10": "MOC",
 };
 function symbolOfAddress(a: string): string {
   return SYMBOLS[a.toLowerCase()] ?? `${a.slice(0, 6)}…${a.slice(-4)}`;

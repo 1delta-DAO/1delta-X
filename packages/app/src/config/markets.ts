@@ -119,6 +119,11 @@ export const TOKENS: Record<number, Record<string, PinnedToken>> = {
     // ERC-2612 permit (docs/gasless-permit-relay.md).
     USDT: { address: "0xaf368c91793cb22739386dfcbbb2f1a9e4bcbebf", decimals: 6 },
     "USDC.e": { address: "0x74c9f2b00581f1b11aa7ff05aa9f608b7389de67", decimals: 6 },
+    // 2026-12-04, symbol()/decimals() read on-chain. Money on Chain's DOC (BTC-backed $1)
+    // and MOC (its governance token): the only Rootstock tokens outside the set above whose
+    // pools still quote $1k at under 1 % impact (QuoterV2, both directions).
+    DOC: { address: "0xe700691da7b9851f2f35f8b8182c69c53ccad9db", decimals: 18 },
+    MOC: { address: "0x9ac7fe28967b30e3a4e6e03286d715b42b453d10", decimals: 18 },
     // RIFP REMOVED 2026-11-26. 0xf4d2… is the LEGACY RIFPro: Money on Chain's current
     // collateral token is 0x7350… (`tcToken()`), all of it held by the TokenMigrator
     // 0xC744…084f, which swaps legacy → new at 0.6339 (`migrateToken`, the holder's whole
@@ -251,6 +256,36 @@ export const MARKETS: Market[] = [
     base: "USDC.e",
     quote: "USD₮0",
   },
+  // Money on Chain markets (2026-12-04): getPool on both factories, every tier, then
+  // QuoterV2 at $10 / $1k / $5k each way. DOC/USD₮0 0.3 % moves 1 bps at $1k (Oku) and
+  // 2 bps (Sushi, one-sided past ~$1k); MOC/WRBTC and MOC/DOC 0.3 % (Oku) ~80–110 bps at
+  // $1k. The other tiers and Sushi's MOC pools quote nothing usable. Left out on purpose:
+  // rUSDT, ETHs, BITP, mHyperBTC, xSolvBTC, mBTC (indexer TVL, but ≥ 24 % impact at $1k
+  // or no quote at all).
+  {
+    id: "rsk-30-doc-usd0",
+    chainId: 30,
+    pools: [
+      { dex: "uniswap-v3", address: "0x92f29ba3ef9f2ee02d4b3d0efa25f16972963bfa", feeBps: 3000 },
+      { dex: "sushiswap-v3", address: "0x2d934b965dacbc92e50e806699ecf54d3eb5132c", feeBps: 3000 },
+    ],
+    base: "DOC",
+    quote: "USD₮0",
+  },
+  {
+    id: "rsk-30-moc-wrbtc",
+    chainId: 30,
+    pools: [{ dex: "uniswap-v3", address: "0xbe092d38045ef7f9cdc5014278a4239e896bf5ca", feeBps: 3000 }],
+    base: "MOC",
+    quote: "WRBTC",
+  },
+  {
+    id: "rsk-30-moc-doc",
+    chainId: 30,
+    pools: [{ dex: "uniswap-v3", address: "0x7cea64466aedf4d3471b13306c9cad457073713b", feeBps: 3000 }],
+    base: "MOC",
+    quote: "DOC",
+  },
 ];
 
 // ── DERIVED markets: any token pair the user picks (docs/synthetic-pairs.md) ──────
@@ -266,7 +301,7 @@ const CHAIN_PREFIX: Record<number, string> = { 1: "eth-1", 56: "bsc-56", 30: "rs
 const HUBS: Record<number, string[]> = { 30: ["USD₮0", "WRBTC", "RIF"], 1: ["ETH", "USDC"], 56: ["WBNB", "USDT"] };
 /** Which side quotes a derived pair: the first of these the pair holds is the QUOTE. */
 const QUOTE_RANK: Record<number, string[]> = {
-  30: ["USD₮0", "USDT", "USDC.e", "USDRIF", "WRBTC", "RIF", "WETH"],
+  30: ["USD₮0", "USDT", "USDC.e", "USDRIF", "DOC", "WRBTC", "RIF", "WETH", "MOC"],
   1: ["USDC", "USDT", "ETH", "WBTC"],
   56: ["USDT", "WBNB", "BTCB", "ETH"],
 };

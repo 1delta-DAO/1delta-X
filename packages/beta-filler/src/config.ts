@@ -40,6 +40,8 @@ export const ROOTSTOCK = {
   rifp: "0xf4d27c56595Ed59B66cC7F03CFF5193e4bd74a61",
   /** Money on Chain's DOC — a hub with live USD₮0 pools on both venues (verified 2026-10-12). */
   doc: "0xe700691dA7b9851F2F35f8b8182c69c53CcaD9Db",
+  /** Money on Chain's MOC — pools vs WRBTC and DOC on Oku (app markets since 2026-12-04). */
+  moc: "0x9AC7fE28967B30E3A4e6e03286d715b42B453D10",
   /**
    * NativeUnwrapModule (task 28, deployed 2026-10-14, verified): the MAKE item that turns
    * an order's WRBTC output leg into raw RBTC for the maker, inside the fill.
@@ -71,6 +73,12 @@ export const ROOTSTOCK_POOLS: readonly RoutePool[] = [
   { market: "rsk-30-rif-usd0", tokenA: ROOTSTOCK.rif, tokenB: ROOTSTOCK.usdt0, fee: 3000, venue: VENUE_OKU, pool: "0x57079b2d3071eb06cce6dbafb9b0306bcc49b020" },
   { market: "rsk-30-rif-wrbtc", tokenA: ROOTSTOCK.rif, tokenB: ROOTSTOCK.wrbtc, fee: 3000, venue: VENUE_OKU, pool: "0xfba1ca3f3f5eafa65c2a535a54fe11f1c3a5f416" },
   { tokenA: ROOTSTOCK.rif, tokenB: ROOTSTOCK.wrbtc, fee: 3000, venue: VENUE_SUSHI_V3, pool: "0x7a110977b642b64ddde6c6d2d4d370ad48993a74" },
+  // Money on Chain markets (2026-12-04; token0/token1/fee/factory read back, QuoterV2 at
+  // $10/$1k/$5k each way — DOC/USD₮0 ~1 bps, MOC pools ~80–110 bps at $1k).
+  { market: "rsk-30-doc-usd0", tokenA: ROOTSTOCK.doc, tokenB: ROOTSTOCK.usdt0, fee: 3000, venue: VENUE_OKU, pool: "0x92f29ba3ef9f2ee02d4b3d0efa25f16972963bfa" },
+  { tokenA: ROOTSTOCK.doc, tokenB: ROOTSTOCK.usdt0, fee: 3000, venue: VENUE_SUSHI_V3, pool: "0x2d934b965dacbc92e50e806699ecf54d3eb5132c" },
+  { market: "rsk-30-moc-wrbtc", tokenA: ROOTSTOCK.moc, tokenB: ROOTSTOCK.wrbtc, fee: 3000, venue: VENUE_OKU, pool: "0xbe092d38045ef7f9cdc5014278a4239e896bf5ca" },
+  { market: "rsk-30-moc-doc", tokenA: ROOTSTOCK.moc, tokenB: ROOTSTOCK.doc, fee: 3000, venue: VENUE_OKU, pool: "0x7cea64466aedf4d3471b13306c9cad457073713b" },
 ];
 
 /**
@@ -971,7 +979,7 @@ function loadRoute(env: Env): RouteConfig | undefined {
     stableSlippageBps: bps(env, "ROUTE_STABLE_SLIPPAGE_BPS", 5),
     gasEstimate,
     maxGas,
-    routeTokens: addrList(env, "ROUTE_TOKENS", [ROOTSTOCK.wrbtc, ROOTSTOCK.usdt0, ROOTSTOCK.weth, ROOTSTOCK.usdrif, ROOTSTOCK.rif, ROOTSTOCK.usdt, ROOTSTOCK.usdce, ROOTSTOCK.rifp]),
+    routeTokens: addrList(env, "ROUTE_TOKENS", [ROOTSTOCK.wrbtc, ROOTSTOCK.usdt0, ROOTSTOCK.weth, ROOTSTOCK.usdrif, ROOTSTOCK.rif, ROOTSTOCK.usdt, ROOTSTOCK.usdce, ROOTSTOCK.rifp, ROOTSTOCK.doc, ROOTSTOCK.moc]),
     minProfitWei: fixed(env, "MIN_PROFIT_RBTC", "0", 18),
     rbtcUsd,
     discovery: loadDiscovery(env, onRootstock),

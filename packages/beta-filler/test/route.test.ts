@@ -116,8 +116,14 @@ describe("route config", () => {
   });
   it("defaults to the app's Rootstock Oku pools + SushiSwap v3 WRBTC/USDT0 and RIF/WRBTC (venue 1) and the USDRIF→WRBTC path", () => {
     expect(rc.pools).toEqual(ROOTSTOCK_POOLS);
-    expect(rc.pools.map((p) => p.market)).toEqual(["rsk-30-wrbtc-usd0", "rsk-30-weth-wrbtc", "rsk-30-usdrif-usd0", undefined, "rsk-30-rif-usd0", "rsk-30-rif-wrbtc", undefined]);
-    expect(rc.pools.map((p) => p.venue)).toEqual([VENUE_OKU, VENUE_OKU, VENUE_OKU, VENUE_SUSHI_V3, VENUE_OKU, VENUE_OKU, VENUE_SUSHI_V3]);
+    expect(rc.pools.map((p) => p.market)).toEqual([
+      "rsk-30-wrbtc-usd0", "rsk-30-weth-wrbtc", "rsk-30-usdrif-usd0", undefined, "rsk-30-rif-usd0", "rsk-30-rif-wrbtc", undefined,
+      "rsk-30-doc-usd0", undefined, "rsk-30-moc-wrbtc", "rsk-30-moc-doc",
+    ]);
+    expect(rc.pools.map((p) => p.venue)).toEqual([
+      VENUE_OKU, VENUE_OKU, VENUE_OKU, VENUE_SUSHI_V3, VENUE_OKU, VENUE_OKU, VENUE_SUSHI_V3,
+      VENUE_OKU, VENUE_SUSHI_V3, VENUE_OKU, VENUE_OKU,
+    ]);
     expect(rc.paths).toHaveLength(1);
     expect(rc.paths[0]!.fees).toEqual([500, 3000]);
     expect(rc.paths[0]!.venue).toBe(0);
@@ -250,10 +256,11 @@ describe("classifyRoute", () => {
     expect(direct.ok).toBe(false); // direct orders use the local Oku path only
   });
   it("ROUTE_TOKENS: with Sushi on, a pair outside the allowlist is refused before any quote (L-6)", () => {
-    const doc = { legsOut: [{ token: ROOTSTOCK.doc, start: 1n, end: 0n, recipient: zeroAddress }] };
-    expect(rc.routeTokens).toEqual([ROOTSTOCK.wrbtc, ROOTSTOCK.usdt0, ROOTSTOCK.weth, ROOTSTOCK.usdrif, ROOTSTOCK.rif, ROOTSTOCK.usdt, ROOTSTOCK.usdce, ROOTSTOCK.rifp]);
+    // rUSDT 0xef21… — a real Rootstock token with dead pools, never listed.
+    const rusdt = { legsOut: [{ token: "0xef213441A85dF4d7ACbDaE0Cf78004e1E486bB96" as Address, start: 1n, end: 0n, recipient: zeroAddress }] };
+    expect(rc.routeTokens).toEqual([ROOTSTOCK.wrbtc, ROOTSTOCK.usdt0, ROOTSTOCK.weth, ROOTSTOCK.usdrif, ROOTSTOCK.rif, ROOTSTOCK.usdt, ROOTSTOCK.usdce, ROOTSTOCK.rifp, ROOTSTOCK.doc, ROOTSTOCK.moc]);
     expect(rc.sushi.enabled).toBe(true);
-    const v = classifyRoute(wrbtcOrder(doc), rc);
+    const v = classifyRoute(wrbtcOrder(rusdt), rc);
     expect(v.ok).toBe(false);
     if (!v.ok) expect(v.reason).toMatch(/ROUTE_TOKENS/);
     // An arbitrary unknown token on either side, too.

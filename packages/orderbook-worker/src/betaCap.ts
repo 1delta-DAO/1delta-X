@@ -43,7 +43,7 @@ interface TokenInfo {
   stable?: true;
 }
 
-/** Pinned per chain (lower-case address): the app's market tokens (config/markets.ts) and DOC. */
+/** Pinned per chain (lower-case address): the app's market tokens (config/markets.ts). */
 export const CAP_TOKENS: Record<number, Record<string, TokenInfo>> = {
   30: {
     "0x542fda317318ebf1d3deaf76e0b632741a7e677d": { decimals: 18 }, // WRBTC
@@ -55,6 +55,7 @@ export const CAP_TOKENS: Record<number, Record<string, TokenInfo>> = {
     "0x74c9f2b00581f1b11aa7ff05aa9f608b7389de67": { decimals: 6, stable: true }, // USDC.e
     "0xf4d27c56595ed59b66cc7f03cff5193e4bd74a61": { decimals: 18 }, // RIFP
     "0xe700691da7b9851f2f35f8b8182c69c53ccad9db": { decimals: 18, stable: true }, // DOC
+    "0x9ac7fe28967b30e3a4e6e03286d715b42b453d10": { decimals: 18 }, // MOC
   },
 };
 /** The wrapped native coin per chain: the NativeBalance view (a raw-coin receipt) is priced as it. */
