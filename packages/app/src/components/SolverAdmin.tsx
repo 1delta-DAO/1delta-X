@@ -1,18 +1,22 @@
 import { useCallback, useReducer, useState } from "react";
-import { createPublicClient, createWalletClient, custom, formatUnits, getAddress, isAddress, zeroAddress, type Address } from "viem";
+import { createPublicClient, createWalletClient, custom, formatUnits, getAddress, isAddress, maxUint256, zeroAddress, type Address } from "viem";
 
 import { chainById } from "../config/chains";
 import type { SolverAdminState } from "../hooks/useSolverAdmin";
 import { userTxGas } from "../lib/chain";
 import { shortHex } from "../lib/format";
 import {
+  grantCall,
+  isFloat,
   returnable,
   returnToFunderCall,
   sweepable,
   sweepAllCall,
+  sweepToFunderCall,
   withdrawCall,
   SWEEP_KEEP,
   type AdminCall,
+  type GrantRow,
   type SolverRow,
   type SolverView,
 } from "../lib/solverAdmin";
@@ -92,9 +96,14 @@ export function SolverAdmin({ chainId, wallet, admin, onChain }: { chainId: numb
 
 const amount = (r: SolverRow, wei: bigint) => `${formatUnits(wei, r.token.decimals)} ${r.token.symbol}`;
 
+/** An allowance as the page shows it: anything at or above 2^255 reads as unlimited (max approvals tick down on use). */
+const UNLIMITED = 1n << 255n;
+const fmtAllowance = (a: bigint) => (a >= UNLIMITED ? "unlimited" : a === 0n ? "none" : formatUnits(a, 18));
+
 function SolverCard({ view, to, busy, send }: { view: SolverView; to: Address | null; busy: boolean; send: (label: string, call: AdminCall) => Promise<void> }) {
   const { contract } = view;
   const rows = view.rows.filter((r) => r.balance > 0n || (r.owed ?? 0n) > 0n);
+  const custodial = contract.kind === "inventory" || contract.kind === "redeem";
   const role = view.owner ? "owner" : view.operator ? "operator" : "no role";
   const sweep = contract.kind === "aggregator" ? sweepable(view) : [];
   return (
@@ -130,7 +139,7 @@ function SolverCard({ view, to, busy, send }: { view: SolverView; to: Address | 
                     <td>{formatUnits(r.balance, r.token.decimals)}</td>
                     {contract.kind === "inventory" && <td className="faint">{formatUnits(r.owed ?? 0n, r.token.decimals)}</td>}
                     <td>
-                      {contract.kind === "inventory" && view.owner && r.balance > 0n && to && (
+                      {custodial && view.owner && r.balance > 0n && to && (
                         <button
                           type="button"
                           className="linkbtn"
@@ -149,7 +158,18 @@ function SolverCard({ view, to, busy, send }: { view: SolverView; to: Address | 
                         >
                           return {formatUnits(back, r.token.decimals)} to funder
                         </button>
+                      )}{" "}
+                      {contract.kind === "redeem" && view.operator && r.balance > 0n && view.funder && view.funder !== zeroAddress && !isFloat(view, r.token.address) && (
+                        <button
+                          type="button"
+                          className="linkbtn"
+                          disabled={busy}
+                          onClick={() => void send(`Sweep ${amount(r, r.balance)} to the funder ${view.funder}`, sweepToFunderCall(contract.address, [r.token.address]))}
+                        >
+                          sweep to funder
+                        </button>
                       )}
+                      {isFloat(view, r.token.address) && <span className="capnote dim"> fee float, kept</span>}
                     </td>
                   </tr>
                 );
@@ -185,6 +205,12 @@ function SolverCard({ view, to, busy, send }: { view: SolverView; to: Address | 
           ) : (
             <span className="capnote dim">Sweeping needs one of the contract's operators.</span>
           ))}
+        {contract.kind === "redeem" && (
+          <span className="capnote dim">
+            Funder {view.funder ? shortHex(view.funder, 6, 4) : "none"} · owner {view.ownerAddress ? shortHex(view.ownerAddress, 6, 4) : "?"}.{" "}
+            {view.owner ? "As owner you can withdraw anything and set the standing grants below." : "Only the owner can withdraw or set grants; an operator can sweep to the funder."}
+          </span>
+        )}
         {contract.kind === "inventory" && (
           <span className="capnote dim">
             Funder {view.funder ? shortHex(view.funder, 6, 4) : "none"} · owner {view.ownerAddress ? shortHex(view.ownerAddress, 6, 4) : "?"}.{" "}
@@ -192,6 +218,51 @@ function SolverCard({ view, to, busy, send }: { view: SolverView; to: Address | 
           </span>
         )}
       </div>
+      {view.grants.length > 0 && <Grants view={view} busy={busy} send={send} />}
+    </div>
+  );
+}
+
+/** The contract's standing allowances; the owner sets or revokes one through the contract's `execute`. */
+function Grants({ view, busy, send }: { view: SolverView; busy: boolean; send: (label: string, call: AdminCall) => Promise<void> }) {
+  const solver = view.contract.address;
+  const set = (g: GrantRow, to: bigint, verb: string) =>
+    void send(`${verb}: ${shortHex(solver, 6, 4)} approves ${g.grant.symbol} to ${g.grant.spender}`, grantCall(solver, g.grant, to));
+  return (
+    <div className="sx">
+      <table className="o">
+        <thead>
+          <tr>
+            <th>Grant</th>
+            <th>Spender</th>
+            <th>Allowance</th>
+            <th />
+          </tr>
+        </thead>
+        <tbody>
+          {view.grants.map((g) => (
+            <tr key={`${g.grant.token}-${g.grant.spender}`}>
+              <td>
+                {g.grant.symbol} <span className="faint">{g.grant.purpose}</span>
+              </td>
+              <td className="faint">{shortHex(g.grant.spender, 6, 4)}</td>
+              <td className={g.allowance === 0n ? "warn" : undefined}>{fmtAllowance(g.allowance)}</td>
+              <td>
+                {view.owner && g.allowance < UNLIMITED && (
+                  <button type="button" className="linkbtn" disabled={busy} onClick={() => set(g, maxUint256, "Approve unlimited")}>
+                    approve unlimited
+                  </button>
+                )}{" "}
+                {view.owner && g.allowance > 0n && (
+                  <button type="button" className="linkbtn" disabled={busy} onClick={() => set(g, 0n, "Revoke")}>
+                    revoke
+                  </button>
+                )}
+              </td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
     </div>
   );
 }

@@ -9,6 +9,11 @@
  *     `withdraw(token, amount, to)` anything (token 0 = RBTC); an operator may only
  *     `returnToFunder(token, amount)`, up to what the funder lent and is owed, and it
  *     always goes to the funder.
+ *   • RootstockRedeemSolver (redeem solver v2, task 34): the owner may `withdraw` too; an
+ *     operator may `sweepToFunder(tokens)`, which always goes to the funder. Its standing
+ *     grants (STANDING_GRANTS) are shown with their allowance, and the owner sets one
+ *     through `execute(token, approve(spender, amount))` — e.g. MOC to MoC's core, which
+ *     lets MoC take its mint/redeem fee in MOC at a third off.
  *
  * Roles are read on chain every time: the page grants nothing, the contracts decide.
  */
@@ -16,7 +21,7 @@ import { encodeFunctionData, erc20Abi, zeroAddress, type Address, type Hex } fro
 
 import { TOKENS } from "../config/markets";
 
-export type SolverKind = "aggregator" | "inventory";
+export type SolverKind = "aggregator" | "inventory" | "redeem";
 
 export interface SolverContract {
   kind: SolverKind;
@@ -28,7 +33,36 @@ export interface SolverContract {
 export const SOLVER_CONTRACTS: Record<number, SolverContract[]> = {
   30: [
     { kind: "aggregator", name: "AggregatorFillSolver v3 (route fills)", address: "0x5987A4AFE1b680DAC657506B69C56b06FFe86cD1" },
-    { kind: "inventory", name: "RootstockInventorySolver (redeem solver)", address: "0x8EbfD8ee6736B5797D77b1B5B22EBe7B668e2743" },
+    { kind: "redeem", name: "RootstockRedeemSolver (redeem solver v2)", address: "0x4F3A17eaE5C9D0f5a8cdeB45365eDd00556DbA9A" },
+    { kind: "inventory", name: "RootstockInventorySolver (redeem solver v1, retired)", address: "0x8EbfD8ee6736B5797D77b1B5B22EBe7B668e2743" },
+  ],
+};
+
+/** An allowance a solver contract should hold: `token` approved to `spender`. */
+export interface StandingGrant {
+  token: Address;
+  symbol: string;
+  spender: Address;
+  /** What the grant is for, as the page shows it. */
+  purpose: string;
+  /** The token is a float the contract KEEPS (the MOC fee float): the page never offers to sweep it out. */
+  float?: boolean;
+}
+
+/** MoC's RIF core on Rootstock: the spender of the redeem solver's MoC grants. */
+const MOC_CORE: Address = "0xA27024Ed70035E46dba712609fc2Afa1c97aA36A";
+
+/**
+ * The grants each contract's MoC ops need, by contract address (lowercase). RIF and USDRIF
+ * to the core are set by v2's constructor (`mintTP` / `redeemTP` pull them); MOC is not:
+ * MoC charges its fee in MOC only when the op's sender holds MOC AND has approved the core,
+ * else in RIF (feeTokenPct 2/3, RootstockRedeemFeeCost.fork.t.sol).
+ */
+export const STANDING_GRANTS: Record<string, StandingGrant[]> = {
+  "0x4f3a17eae5c9d0f5a8cdeb45365edd00556dba9a": [
+    { token: "0x9AC7fE28967B30E3A4e6e03286d715b42B453D10", symbol: "MOC", spender: MOC_CORE, purpose: "MoC fee paid in MOC (a third off)", float: true },
+    { token: "0x2AcC95758f8b5F583470ba265EB685a8F45fC9D5", symbol: "RIF", spender: MOC_CORE, purpose: "mintTP pulls RIF" },
+    { token: "0x3A15461d8aE0F0Fb5Fa2629e9DA7D66A794a6e37", symbol: "USDRIF", spender: MOC_CORE, purpose: "redeemTP pulls USDRIF" },
   ],
 };
 
@@ -84,6 +118,34 @@ export const INVENTORY_ADMIN_ABI = [
   },
 ] as const;
 
+export const REDEEM_ADMIN_ABI = [
+  { type: "function", name: "owner", stateMutability: "view", inputs: [], outputs: [{ type: "address" }] },
+  { type: "function", name: "operators", stateMutability: "view", inputs: [{ name: "who", type: "address" }], outputs: [{ type: "bool" }] },
+  { type: "function", name: "funder", stateMutability: "view", inputs: [], outputs: [{ type: "address" }] },
+  {
+    type: "function",
+    name: "withdraw",
+    stateMutability: "nonpayable",
+    inputs: [
+      { name: "token", type: "address" },
+      { name: "amount", type: "uint256" },
+      { name: "to", type: "address" },
+    ],
+    outputs: [],
+  },
+  { type: "function", name: "sweepToFunder", stateMutability: "nonpayable", inputs: [{ name: "tokens", type: "address[]" }], outputs: [] },
+  {
+    type: "function",
+    name: "execute",
+    stateMutability: "payable",
+    inputs: [
+      { name: "target", type: "address" },
+      { name: "data", type: "bytes" },
+    ],
+    outputs: [{ type: "bytes" }],
+  },
+] as const;
+
 /** The balance floor `sweepAll` leaves per token (AggregatorFillSolver retain mode). */
 export const SWEEP_KEEP = 1n;
 
@@ -115,6 +177,11 @@ export interface SolverRow {
   owed?: bigint;
 }
 
+export interface GrantRow {
+  grant: StandingGrant;
+  allowance: bigint;
+}
+
 export interface SolverView {
   contract: SolverContract;
   /** May sweep (aggregator) / return loans (inventory). */
@@ -124,6 +191,8 @@ export interface SolverView {
   ownerAddress?: Address;
   funder?: Address;
   rows: SolverRow[];
+  /** The contract's {@link STANDING_GRANTS} with their live allowance. */
+  grants: GrantRow[];
 }
 
 export interface AdminReader {
@@ -140,19 +209,40 @@ export async function readSolver(reader: AdminReader, contract: SolverContract, 
     t.address === zeroAddress
       ? reader.getBalance({ address: contract.address })
       : (reader.readContract({ address: t.address, abi: erc20Abi, functionName: "balanceOf", args: [contract.address] }) as Promise<bigint>).catch(() => 0n);
+  // An unreadable allowance shows as 0 too: the page then offers to set it.
+  const grants = Promise.all(
+    (STANDING_GRANTS[contract.address.toLowerCase()] ?? []).map(async (grant) => ({
+      grant,
+      allowance: await (reader.readContract({ address: grant.token, abi: erc20Abi, functionName: "allowance", args: [contract.address, grant.spender] }) as Promise<bigint>).catch(() => 0n),
+    })),
+  );
   if (contract.kind === "aggregator") {
-    const [operator, balances] = await Promise.all([
+    const [operator, balances, g] = await Promise.all([
       reader.readContract({ address: contract.address, abi: AGGREGATOR_ADMIN_ABI, functionName: "isOperator", args: [who] }) as Promise<boolean>,
       Promise.all(tokens.map(balanceOf)),
+      grants,
     ]);
-    return { contract, operator, owner: false, rows: tokens.map((token, i) => ({ token, balance: balances[i]! })) };
+    return { contract, operator, owner: false, rows: tokens.map((token, i) => ({ token, balance: balances[i]! })), grants: g };
+  }
+  if (contract.kind === "redeem") {
+    const read = (functionName: string, args?: readonly unknown[]) => reader.readContract({ address: contract.address, abi: REDEEM_ADMIN_ABI, functionName, ...(args ? { args } : {}) });
+    const [ownerAddress, isOp, funder, balances, g] = await Promise.all([
+      read("owner") as Promise<Address>,
+      read("operators", [who]) as Promise<boolean>,
+      read("funder") as Promise<Address>,
+      Promise.all(tokens.map(balanceOf)),
+      grants,
+    ]);
+    const owner = same(ownerAddress, who);
+    return { contract, operator: isOp || owner, owner, ownerAddress, funder, rows: tokens.map((token, i) => ({ token, balance: balances[i]! })), grants: g };
   }
   const read = (functionName: string, args?: readonly unknown[]) => reader.readContract({ address: contract.address, abi: INVENTORY_ADMIN_ABI, functionName, ...(args ? { args } : {}) });
-  const [ownerAddress, isOp, funder, balances] = await Promise.all([
+  const [ownerAddress, isOp, funder, balances, g] = await Promise.all([
     read("owner") as Promise<Address>,
     read("operators", [who]) as Promise<boolean>,
     read("funder") as Promise<Address>,
     Promise.all(tokens.map(balanceOf)),
+    grants,
   ]);
   const owed = await Promise.all(tokens.map((t) => (t.address === zeroAddress || funder === zeroAddress ? 0n : (read("owedToFunder", [funder, t.address]) as Promise<bigint>))));
   const owner = same(ownerAddress, who);
@@ -164,6 +254,7 @@ export async function readSolver(reader: AdminReader, contract: SolverContract, 
     ownerAddress,
     funder,
     rows: tokens.map((token, i) => ({ token, balance: balances[i]!, owed: owed[i]! })),
+    grants: g,
   };
 }
 
@@ -198,4 +289,19 @@ export function withdrawCall(solver: Address, token: Address, amount: bigint, to
 
 export function returnToFunderCall(solver: Address, token: Address, amount: bigint): AdminCall {
   return { to: solver, data: encodeFunctionData({ abi: INVENTORY_ADMIN_ABI, functionName: "returnToFunder", args: [token, amount] }) };
+}
+
+export function sweepToFunderCall(solver: Address, tokens: Address[]): AdminCall {
+  return { to: solver, data: encodeFunctionData({ abi: REDEEM_ADMIN_ABI, functionName: "sweepToFunder", args: [tokens] }) };
+}
+
+/** The owner's `execute(token, approve(spender, amount))`: the contract approves, the owner's wallet signs. */
+export function grantCall(solver: Address, grant: StandingGrant, amount: bigint): AdminCall {
+  const approve = encodeFunctionData({ abi: erc20Abi, functionName: "approve", args: [grant.spender, amount] });
+  return { to: solver, data: encodeFunctionData({ abi: REDEEM_ADMIN_ABI, functionName: "execute", args: [grant.token, approve] }) };
+}
+
+/** Whether a row's token is a float the contract keeps (never offered for a sweep). */
+export function isFloat(view: SolverView, token: Address): boolean {
+  return view.grants.some((g) => g.grant.float && same(g.grant.token, token));
 }
