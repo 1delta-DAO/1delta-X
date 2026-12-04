@@ -232,11 +232,10 @@ RAIL_USDRIF_BATCH = "100"
 # token:targetUsd:fee). The USDRIF reserve's band top is left alone by the RIF rail.
 # WRBTC $60 ±50 % (volatile); USDRIF $100 ±20 % (2026-12-03, was ±100 %: the rail redeems the
 # USDRIF above its top toward the RIF target); RIF $180 ±50 % (≈ the rail's 35–65 % share band
-# of a ~$370 wallet; shares the rail's pairs; the redeem solver may borrow all of it);
-# MOC $15 ±100 % (2026-12-04: a taster reserve, ~340 MOC; tickets ≤ ~$15 either way, larger
-# ones route). LAST on purpose: it has no MOC/USD₮0 pool, so `rebalance-spot` (one
-# single-pool swap at the listed fee) cannot re-centre it; re-centre MOC by hand via WRBTC.
-SPOT_RESERVES = "0x542fDA317318eBF1d3DEAf76E0b632741A7e677d:60:3000,0x3A15461d8aE0F0Fb5Fa2629e9DA7D66A794a6e37:100:500:2000,0x2AcC95758f8b5F583470ba265EB685a8F45fC9D5:180:3000:5000,0x9AC7fE28967B30E3A4e6e03286d715b42B453D10:15:3000:10000"
+# of a ~$370 wallet; shares the rail's pairs; the redeem solver may borrow all of it).
+# No MOC reserve: the wallet's MOC is the redeem solver's MoC fee float (moved to the solver),
+# which spot must not trade away.
+SPOT_RESERVES = "0x542fDA317318eBF1d3DEAf76E0b632741A7e677d:60:3000,0x3A15461d8aE0F0Fb5Fa2629e9DA7D66A794a6e37:100:500:2000,0x2AcC95758f8b5F583470ba265EB685a8F45fC9D5:180:3000:5000"
 SPOT_BAND_BPS = "5000"
 SPOT_MAX_TICKET_USD = "100"
 SPOT_CHARGE_GAS = "150000"
