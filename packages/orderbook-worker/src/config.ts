@@ -28,6 +28,12 @@ export interface Env {
   RPC_FALLBACK_URLS?: string;
   /** Keyed fallback endpoint(s), a secret: tried before RPC_FALLBACK_URLS. */
   RPC_FALLBACK_URLS_SECRET?: string;
+  /**
+   * Blockscout PRO API key (a secret, `proapi_…`): when set, the fill index and on-chain
+   * cancels read their logs from Blockscout's keyed `module=logs` API instead of
+   * `eth_getLogs`, which no keyless Rootstock RPC serves (chain.ts `blockscoutLogs`).
+   */
+  BLOCKSCOUT_API_KEY?: string;
   RPC_MULTICALL?: string;
   /** Optional Durable Object location hint (`wnam`, `enam`, `weur`, …); only affects object CREATION. */
   DO_LOCATION_HINT?: string;
@@ -87,6 +93,8 @@ export interface WorkerConfig {
   rpcFallbackUrls: string[];
   /** Merge concurrent eth_call reads into Multicall3 (RPC_MULTICALL=1). */
   rpcMulticall: boolean;
+  /** BLOCKSCOUT_API_KEY: logs from Blockscout's PRO API instead of `eth_getLogs` (never echoed). */
+  blockscoutApiKey?: string;
   /** Which binding `chain.rpcUrl` came from (status only; the URL itself is never echoed). */
   rpcSource: "RPC_URL_SECRET" | "RPC_URL" | "none";
   /** False while SETTLEMENT / PERMIT3 / LENS are still placeholders: writes 503, the alarm skips chain work. */
@@ -251,6 +259,7 @@ export function loadConfig(env: Env): WorkerConfig {
       .map((u) => u.trim())
       .filter((u) => /^https?:\/\//.test(u) && u !== rpc.url),
     rpcMulticall: (env.RPC_MULTICALL ?? "") === "1",
+    ...(env.BLOCKSCOUT_API_KEY?.trim() ? { blockscoutApiKey: env.BLOCKSCOUT_API_KEY.trim() } : {}),
     rpcSource: rpc.source,
     configured,
     ocoModules: addrList(env.OCO_MODULES, "OCO_MODULES"),

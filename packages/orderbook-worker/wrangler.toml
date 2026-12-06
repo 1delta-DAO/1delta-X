@@ -6,10 +6,12 @@
 # Secrets (never in this file): `wrangler secret put <NAME>`
 #   BINDING_KEY     shared with the app's Pages project (ORDERBOOK_BINDING_KEY) and
 #                   the filler worker — see README "Client IP and spoofing"
-#   RPC_URL_SECRET  REQUIRED IN PRODUCTION: a keyed Rootstock RPC that serves
-#                   eth_getLogs (e.g. Alchemy, which documents eth_getLogs on
-#                   Rootstock). Read in preference to the RPC_URL var below, so the
-#                   var line can stay (a var and a secret cannot share a name).
+#   BLOCKSCOUT_API_KEY  the Blockscout PRO key (`proapi_…`, free at dev.blockscout.com):
+#                   the fill index and on-chain cancels read their logs from its
+#                   `module=logs` API (2026-12-06), since no keyless Rootstock RPC
+#                   serves eth_getLogs. Unset = eth_getLogs over the RPCs below.
+#   RPC_URL_SECRET  optional: a keyed Rootstock RPC, read in preference to the RPC_URL
+#                   var below (a var and a secret cannot share a name).
 
 name = "orderbook-1delta-rsk"
 main = "src/index.ts"

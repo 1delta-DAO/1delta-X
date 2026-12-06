@@ -139,10 +139,58 @@ export function decodeReceiptLogs(logs: readonly RawLog[], settlement: Address, 
   return out.sort(byPosition);
 }
 
-export function viemChainReader(client: PublicClient, settlement: Address, ocoModules: readonly Address[]): ChainReader {
+/** Etherscan-style `getLogs` answers at most this many rows; a full page means "narrow the range". */
+export const BLOCKSCOUT_PAGE = 1000;
+
+/**
+ * A log source over Blockscout's PRO API (`https://api.blockscout.com/{chainId}/api`,
+ * `module=logs&action=getLogs`): Rootstock's public nodes serve no `eth_getLogs`, the keyless
+ * Blockscout eth-rpc allows ~10 requests per window from a shared Worker IP, and the PRO API
+ * exposes no JSON-RPC for chain 30 (2026-12-06) — only this Etherscan-style call, keyed. Rows
+ * are decoded exactly like a receipt's ({@link decodeReceiptLogs}). A full page throws, so the
+ * scan's span halves rather than missing the rows past it.
+ */
+export function blockscoutLogs(
+  o: { chainId: number; apiKey: string; settlement: Address; ocoModules: readonly Address[]; fetchFn?: typeof fetch; base?: string },
+): (from: bigint, to: bigint) => Promise<ChainLog[]> {
+  const base = (o.base ?? `https://api.blockscout.com/${o.chainId}/api`).replace(/\/$/, "");
+  const doFetch = o.fetchFn ?? fetch;
+  const one = async (address: Address, from: bigint, to: bigint): Promise<RawLog[]> => {
+    const q = new URLSearchParams({ module: "logs", action: "getLogs", fromBlock: from.toString(), toBlock: to.toString(), address, apikey: o.apiKey });
+    const res = await doFetch(`${base}?${q}`, { headers: { accept: "application/json" } });
+    if (!res.ok) throw new Error(`blockscout getLogs: HTTP ${res.status}`);
+    const body = (await res.json()) as { status?: string; message?: string; result?: unknown };
+    if (!Array.isArray(body.result)) {
+      if (/no records found/i.test(body.message ?? "")) return [];
+      throw new Error(`blockscout getLogs: ${String(body.message ?? "bad response").slice(0, 120)}`);
+    }
+    if (body.result.length >= BLOCKSCOUT_PAGE) throw new Error(`blockscout getLogs: ${body.result.length} rows for ${from}-${to}, a full page`);
+    return (body.result as Array<{ address: string; topics: (string | null)[]; data: string; blockNumber: string; logIndex: string; transactionHash: string }>).map((r) => ({
+      address: r.address as Address,
+      topics: r.topics.filter((t): t is string => typeof t === "string" && t.length > 0) as Hex[],
+      data: (r.data || "0x") as Hex,
+      blockNumber: BigInt(r.blockNumber),
+      logIndex: Number(BigInt(r.logIndex || "0x0")),
+      transactionHash: r.transactionHash as Hex,
+    }));
+  };
+  return async (from, to) => {
+    const raw = (await Promise.all([o.settlement, ...o.ocoModules].map((a) => one(a, from, to)))).flat();
+    return decodeReceiptLogs(raw, o.settlement, o.ocoModules);
+  };
+}
+
+export function viemChainReader(
+  client: PublicClient,
+  settlement: Address,
+  ocoModules: readonly Address[],
+  /** Replaces `eth_getLogs` (e.g. {@link blockscoutLogs}) when the RPCs serve none. */
+  logsSource?: (from: bigint, to: bigint) => Promise<ChainLog[]>,
+): ChainReader {
   return {
     blockNumber: () => client.getBlockNumber({ cacheTime: 0 }),
     async logs(from, to) {
+      if (logsSource) return logsSource(from, to);
       const out: ChainLog[] = [];
       collectChainLogs(await client.getLogs({ address: settlement, events: SETTLEMENT_EVENT_ABIS as never, fromBlock: from, toBlock: to }), out);
       if (ocoModules.length) {

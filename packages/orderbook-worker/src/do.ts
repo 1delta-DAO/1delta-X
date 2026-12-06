@@ -3,7 +3,7 @@ import { CancelVerifier, Verifier } from "@1delta-x/orderbook/pure";
 import { createPublicClient, defineChain, fallback, http, type PublicClient } from "viem";
 
 import { fetchSushiPrices } from "./betaCap";
-import { viemChainReader } from "./chain";
+import { blockscoutLogs, viemChainReader } from "./chain";
 import { loadConfig, RPC_TIMEOUT_MS, type Env, type WorkerConfig } from "./config";
 import { json, OrderBookCore, type CoreDeps } from "./core";
 
@@ -67,7 +67,12 @@ export const defaultDeps: DepsFactory = (cfg) => {
   return {
     verifier: new Verifier(getClient(), cfg.chain, { maxRecheckCalls: cfg.verifier.maxRecheckCalls, maxSweepMs: cfg.verifier.maxSweepMs }),
     cancelVerifier: new CancelVerifier(getClient, cfg.chain),
-    chain: viemChainReader(getClient(), cfg.chain.settlement, cfg.ocoModules),
+    chain: viemChainReader(
+      getClient(),
+      cfg.chain.settlement,
+      cfg.ocoModules,
+      cfg.blockscoutApiKey ? blockscoutLogs({ chainId: cfg.chain.chainId, apiKey: cfg.blockscoutApiKey, settlement: cfg.chain.settlement, ocoModules: cfg.ocoModules }) : undefined,
+    ),
     // ERC-1271 for a contract-wallet entrant (the prize draw); an EOA never gets here.
     isValidSignature: async (signer, hash, signature) => {
       try {
