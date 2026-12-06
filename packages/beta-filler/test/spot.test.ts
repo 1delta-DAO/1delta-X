@@ -3,7 +3,7 @@
  * valued at the pool with half its fee handed to the maker, quoted at a direct swap's gas; reserves kept in a band against USD₮0.
  */
 import { forLegPreFund, ItemOp, ItemPolicy, OrderSide, SETTLEMENT_ABI, withFillOnce, withItemPolicy, type Order } from "@1delta-x/sdk";
-import { decodeFunctionData, encodeAbiParameters, getAddress, keccak256, parseTransaction, zeroAddress, type Address, type Hex } from "viem";
+import { decodeFunctionData, encodeAbiParameters, getAddress, keccak256, parseTransaction, RpcRequestError, zeroAddress, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { describe, expect, it } from "vitest";
 
@@ -11,7 +11,7 @@ import { SWAP_ROUTER02_ABI } from "../src/chain";
 import { loadConfig, parseSpotReserves, ROOTSTOCK } from "../src/config";
 import { GasRatios } from "../src/gasRatio";
 import { Guard } from "../src/guard";
-import { Filler } from "../src/filler";
+import { errLine, Filler } from "../src/filler";
 import { Budget, claimedPair } from "../src/policy";
 import { Rebalancer } from "../src/rebalance";
 import { pathFeePpm } from "../src/routeFiller";
@@ -450,5 +450,15 @@ describe("RBTC out (task 32 Part 2): spot fills the NativeUnwrapModule PULL shap
     const q = await f.quoteInventory(USD0, WRBTC, 20_000_000n, GAS_PRICE, false, true);
     expect(q.ok && q.candidate.native).toBe("unwrap");
     expect(await f.quoteInventory(USDRIF, getAddress(ROOTSTOCK.usdt0), 10n ** 19n, GAS_PRICE, false, true)).toMatchObject({ ok: false });
+  });
+});
+
+describe("spot failure lines carry the node's message, code and revert data (order 0x6f70…dea3, 2026-12-05)", () => {
+  it("errLine: first line + details + code + data; no URL", () => {
+    const e = new RpcRequestError({ body: {}, url: "https://lb.drpc.live/SECRET", error: { code: -32015, message: "VM Exception while processing transaction: transaction reverted", data: "0xeffaea80" } });
+    const line = errLine(e);
+    expect(line).toBe("RPC Request failed. VM Exception while processing transaction: transaction reverted (code -32015) data 0xeffaea80");
+    expect(line).not.toMatch(/drpc|SECRET/);
+    expect(errLine(new Error("plain\nsecond line"))).toBe("plain");
   });
 });

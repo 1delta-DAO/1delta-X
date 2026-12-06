@@ -1,4 +1,4 @@
-import { decodeFillUpToResult, encodeFillUpTo, isFillOnce, type Erc2612Permit, type Order } from "@1delta-x/sdk";
+import { decodeFillUpToResult, encodeFillUpTo, isFillOnce, unpackTiming, type Erc2612Permit, type Order } from "@1delta-x/sdk";
 import type { BookEntry } from "./intake";
 import type { Address, Hex } from "viem";
 
@@ -21,6 +21,7 @@ import {
   quoteUsdt0ForUsdrif,
   quoteUsdt0ToUsdrif,
   quoteWrbtcToUsdt0,
+  readHead,
   rifForUsdrif,
   walletMix,
   type Chain,
@@ -223,8 +224,14 @@ export class Filler {
       return await this.spot!.fill(host, entry, tokenIn, tokenOut, permit, nativeOut);
     } catch (e) {
       if (isAuctionNotStarted(e)) return this.skip(orderHash, "auction not started at the latest block");
+      // A node that drops the revert data hides AuctionNotStarted behind a bare revert, and
+      // the backoff then outlives a ~5-minute ticket: read the head and decide from the
+      // order's own timing instead.
+      const head = await readHead(this.chain.pub);
+      const start = BigInt(unpackTiming(entry.announce.order.timing).decayStartTime);
+      if (head && head.timestamp < start) return this.skip(orderHash, `auction not started at the latest block (#${head.number}, ${start - head.timestamp}s before its start)`);
       this.guard.onSimFail(orderHash, "inventory", Date.now());
-      const reason = sanitize(errLine(e));
+      const reason = sanitize(`${errLine(e)}${head ? ` at head #${head.number} (+${head.timestamp - start}s into the auction)` : ""}`);
       this.log(`✗ [inventory] spot ${orderHash} ${reason}`);
       return { orderHash, status: "failed", reason, strategy: "inventory" };
     } finally {
@@ -722,5 +729,11 @@ export function errLine(e: unknown): string {
   const c = typeof err.code === "number" ? err.code : err.cause?.code;
   const details = err.details;
   const code = typeof c === "number" ? ` (code ${c})` : "";
-  return typeof details === "string" && details && !first.includes(details) ? `${first} ${details}${code}` : `${first}${code}`;
+  let d: { data?: unknown; cause?: unknown } | undefined = err;
+  let data = "";
+  for (let i = 0; d && i < 6 && !data; i++) {
+    if (typeof d.data === "string" && d.data.startsWith("0x") && d.data.length > 2) data = ` data ${d.data.slice(0, 74)}`;
+    d = d.cause as typeof d;
+  }
+  return typeof details === "string" && details && !first.includes(details) ? `${first} ${details}${code}${data}` : `${first}${code}${data}`;
 }
