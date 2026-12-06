@@ -308,7 +308,14 @@ export class SpotFiller {
     const [q, usd, spendable] = await Promise.all([this.value(tokenIn, tokenOut, received), this.usd6(tokenIn, received), this.spendable(tokenOut)]);
     if (q === undefined || usd === undefined) return host.skip(orderHash, "spot: no pool quote to value the fill");
     const value = q.value;
-    if (usd < p.minFillUsdt0) return host.skip(orderHash, "spot: below minimum fill", true);
+    // The minimum sizes the ORDER, as the quote did (its amountIn = the input at its most):
+    // a rising input starts under it (a $5 ticket opens at ~$4.91) and reaches it only at
+    // the auction's end, so the preview's `received` alone refused every minimum-size
+    // ticket until it expired (2026-12-05). Plain shape: one input leg, never proportional.
+    const leg = order.legsIn[0]!;
+    const most = leg.end > leg.start ? leg.end : leg.start;
+    const sizeUsd = most > received ? await this.usd6(tokenIn, most) : usd;
+    if (sizeUsd === undefined || sizeUsd < p.minFillUsdt0) return host.skip(orderHash, "spot: below minimum fill", true);
     if (usd > p.spot.maxTicketUsd6) return host.skip(orderHash, `spot: above SPOT_MAX_TICKET_USD`, true);
     if (paid > spendable) return host.skip(orderHash, `spot: reserve ${fmtUnits(spendable, 18)} short of ${paid} ${tokenOut}`);
     if (this.budget.remaining(SPOT_BUDGET_KEY, Date.now()) < usd) return host.skip(orderHash, "spot: hourly spot budget exhausted");

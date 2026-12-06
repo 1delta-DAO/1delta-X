@@ -224,7 +224,7 @@ export class Filler {
     } catch (e) {
       if (isAuctionNotStarted(e)) return this.skip(orderHash, "auction not started at the latest block");
       this.guard.onSimFail(orderHash, "inventory", Date.now());
-      const reason = sanitize(e instanceof Error ? e.message.split("\n")[0]! : String(e));
+      const reason = sanitize(errLine(e));
       this.log(`✗ [inventory] spot ${orderHash} ${reason}`);
       return { orderHash, status: "failed", reason, strategy: "inventory" };
     } finally {
@@ -708,4 +708,19 @@ export class Filler {
     this.log(`→ [inventory] sent ${appr.reset ? "approval reset (0)" : `approval of ${appr.amount}`} of ${token} to Settlement, tx ${r.tx} — the fill follows once it is mined`);
     return { orderHash, status: "pending", reason: "approval sent", tx: r.tx, strategy: "inventory", final: true };
   }
+}
+
+/**
+ * An error's first line plus viem's `details` (the node's own message and code), which the
+ * first line alone drops: a spot ticket failed three times on a bare "RPC Request failed."
+ * (order 0x6f70…dea3, 2026-12-05) with nothing to tell a revert from a dead endpoint.
+ */
+export function errLine(e: unknown): string {
+  if (!(e instanceof Error)) return String(e);
+  const first = e.message.split("\n")[0]!;
+  const err = e as { code?: unknown; details?: unknown; cause?: { code?: unknown } };
+  const c = typeof err.code === "number" ? err.code : err.cause?.code;
+  const details = err.details;
+  const code = typeof c === "number" ? ` (code ${c})` : "";
+  return typeof details === "string" && details && !first.includes(details) ? `${first} ${details}${code}` : `${first}${code}`;
 }

@@ -210,6 +210,22 @@ describe("spot fill: valued at the pool with the maker's fee share, gated at the
     expect(await spot(chain).s.quote(WRBTC, USD0, received, GAS_PRICE)).toMatchObject({ ok: false, reason: expect.stringMatching(/band top/) });
   });
 
+  it("the minimum sizes the ORDER at its most: a $5 ticket whose rising input opens at $4.91 fills (order 0x804c…a0a6, 2026-12-05)", async () => {
+    const paid = 4n * 10n ** 13n; // 0.00004 WRBTC ($4): well inside the gate
+    const rising = { legsIn: [{ token: USD0, start: 4_908_499n, end: 5_000_000n }] };
+    const { sent, chain } = fakeChain({ [WRBTC.toLowerCase()]: 6n * 10n ** 14n }, { received: 4_908_499n, paid });
+    const h = host();
+    const out = await spot(chain).s.fill(h, entry(order(USD0, 4_908_499n, WRBTC, paid, rising as Partial<Order>)) as never, USD0, WRBTC);
+    expect(out, h.skips.join("; ")).toMatchObject({ status: "pending", received: 4_908_499n });
+    expect(sent).toHaveLength(1);
+    // An order under the minimum even at its most still rests.
+    const small = fakeChain({ [WRBTC.toLowerCase()]: 6n * 10n ** 14n }, { received: 4_800_000n, paid });
+    const h2 = host();
+    const tiny = { legsIn: [{ token: USD0, start: 4_800_000n, end: 4_900_000n }] };
+    expect(await spot(small.chain).s.fill(h2, entry(order(USD0, 4_800_000n, WRBTC, paid, tiny as Partial<Order>)) as never, USD0, WRBTC)).toMatchObject({ status: "skipped", rest: true });
+    expect(h2.skips[0]).toMatch(/below minimum fill/);
+  });
+
   it("refuses a price that does not cover the costs (rests), and a reserve that cannot pay", async () => {
     const tight = feeShared(value, 3000, 5000n) - 10n ** 11n; // $0.01 under the maker's price (the pool + half its fee)
     const a = fakeChain({ [WRBTC.toLowerCase()]: 6n * 10n ** 14n }, { received: 20_000_000n, paid: tight });
