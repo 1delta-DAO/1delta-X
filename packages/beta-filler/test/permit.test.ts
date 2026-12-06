@@ -101,6 +101,7 @@ function world(o: { received?: bigint; owed?: bigint } = {}) {
     nonce: 0n, // USD₮0 nonces(maker)
     funded: false, // an allowance exists: the lens reports the order fillable
     dust: undefined as bigint | undefined, // a leftover allowance: the lens reports a sliver fillable
+    makerAllowance: undefined as bigint | undefined, // the maker's direct USD₮0 allowance to Settlement (item orders)
     makerBalance: IN,
     quoteOut: 10n ** 16n, // the pool's output for the whole input
     receipt: "none" as "none" | "success" | "reverted",
@@ -137,7 +138,7 @@ function world(o: { received?: bigint; owed?: bigint } = {}) {
       return { status: w.receipt, gasUsed: 280_000n, effectiveGasPrice: GAS_PRICE };
     },
     getTransaction: async () => ({}),
-    readContract: async ({ functionName, address }: { functionName: string; address: Address }) => {
+    readContract: async ({ functionName, address, args }: { functionName: string; address: Address; args?: readonly unknown[] }) => {
       switch (functionName) {
         case "SETTLEMENT": return SETTLEMENT;
         case "GATED": return true;
@@ -156,7 +157,7 @@ function world(o: { received?: bigint; owed?: bigint } = {}) {
         case "remaining": return IN;
         case "nonces": return w.nonce;
         case "balanceOf": return address.toLowerCase() === USDT0.toLowerCase() ? w.makerBalance : 0n;
-        case "allowance": return 10n ** 30n;
+        case "allowance": return w.makerAllowance !== undefined && String(args?.[0]).toLowerCase() === MAKER.toLowerCase() ? w.makerAllowance : 10n ** 30n;
       }
       throw new Error(`unexpected read ${functionName}`);
     },
@@ -353,6 +354,24 @@ describe("permitStage", () => {
     expect(await permitStage(chain, cfg, entry(), nowS)).toEqual({ kind: "funded", fillable: IN / 300n });
     w.dust = undefined;
     expect((await permitStage(chain, cfg, entry(), nowS)).kind).toBe("dead");
+  });
+});
+
+describe("permitStage on an item-bearing order (the app's RBTC-out ticket, 2026-12-06)", () => {
+  it("the lens reports the whole remainder unfunded (no funding cap with items): the maker's allowance decides, so the permit is carried", async () => {
+    const cfg = loadConfig(ENV);
+    const { w, chain } = world();
+    const nowS = BigInt(Math.floor(Date.now() / 1000));
+    const unwrapItem = { op: 0, module: "0xB6107a1DEa7Ae04129aBc27ce607249049f3C735" as Address, amount: 0n, recipient: zeroAddress, data: "0x" as Hex };
+    const withItem = entry({ order: order({ items: [unwrapItem] as never }) });
+    w.funded = true; // what the lens says for any item order, funded or not
+    w.makerAllowance = 0n;
+    expect(await permitStage(chain, cfg, withItem, nowS)).toEqual({ kind: "permit", fillable: IN, permit: PERMIT });
+    w.makerAllowance = IN; // the permit ran (or the maker approved): funded, no permit
+    expect(await permitStage(chain, cfg, withItem, nowS)).toEqual({ kind: "funded", fillable: IN });
+    // A plain order keeps trusting the lens, which caps by funding there.
+    w.makerAllowance = 0n;
+    expect(await permitStage(chain, cfg, entry(), nowS)).toEqual({ kind: "funded", fillable: IN });
   });
 });
 

@@ -1,5 +1,5 @@
 import { ERC2612_ABI, OrderSide, packOrder, SETTLEMENT_LENS_ABI, type Erc2612Permit, type Order } from "@1delta-x/sdk";
-import type { Address } from "viem";
+import { erc20Abi, type Address } from "viem";
 
 import type { Chain } from "./chain";
 import type { Config } from "./config";
@@ -89,8 +89,20 @@ export async function permitStage(c: Chain, cfg: Config, entry: BookEntry, nowS:
     c.pub.readContract({ address: p.token, abi: ERC2612_ABI, functionName: "nonces", args: [order.maker] }) as Promise<bigint>,
     c.pub.readContract({ address: p.token, abi: ERC2612_ABI, functionName: "balanceOf", args: [order.maker] }) as Promise<bigint>,
   ]);
-  const [status, fillable, sigValid] = state;
+  const [status, lensFillable, sigValid] = state;
   if (Number(status) !== FILLABLE || !sigValid) return { kind: "dead", reason: `order not fillable (lens status ${status}${sigValid ? "" : ", bad signature"})` };
+  // The lens caps fillable by the maker's funding only for orders WITHOUT items
+  // (SettlementLens._orderState): for an item-bearing one — the app's RBTC-out ticket, its
+  // NativeUnwrapModule item — it reports the whole remainder however unfunded the maker
+  // is. Read as "funded", the permit was dropped and every fill simulation reverted
+  // TransferFromFailed until the order expired (2026-12-06, order 0x7997…bcca8). So for
+  // those, the maker's DIRECT allowance to Settlement (what the permit sets) decides.
+  let fillable = lensFillable;
+  if (order.items.length > 0) {
+    const need = order.legsIn.reduce((a, l) => (l.token.toLowerCase() === p.token.toLowerCase() ? a + (l.end > l.start ? l.end : l.start) : a), 0n);
+    const allowance = (await c.pub.readContract({ address: p.token, abi: erc20Abi, functionName: "allowance", args: [order.maker, cfg.settlement] })) as bigint;
+    if (allowance < need) fillable = 0n;
+  }
   // An allowance already funds it ALL — the permit ran (front-run, or an earlier fill of
   // ours) or the maker approved: fill without the permit, it would only cost gas.
   if (fillable > 0n && fillable >= remaining) return { kind: "funded", fillable };
