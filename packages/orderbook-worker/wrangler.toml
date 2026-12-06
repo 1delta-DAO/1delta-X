@@ -42,16 +42,16 @@ CHAIN_ID = "30"
 SETTLEMENT = "0xe6EDbb5c49Fb4CFb313476e3B78E274D3584ddf5"   # Rootstock beta 2026-10-09 (b23ec90)
 PERMIT3 = "0xabaefb5ae495Dcbce40d1e057346f31A500668a8"
 LENS = "0xF9e905EdCC376FDaBF62Ca0966624611721C5206"
-# Fallback only. Rootstock's public node does NOT serve eth_getLogs (JSON-RPC
-# -32601), so on it the fill index and on-chain cancels never advance: /health then
-# reports `logsUnsupported: true`, the filler worker alerts, and the lens re-check
-# falls back to a 60 s cadence. Set the RPC_URL_SECRET secret (see the top).
-RPC_URL = "https://public-node.rsk.co"
-# Backups in order when the primary errors, times out or rate-limits (the filler leads
-# with the gateway; the book leads with the public node so the two do not share one
-# endpoint's rate limit — 2026-10-13: gateway 429s made POST /orders fail).
-# (+ the secret RPC_FALLBACK_URLS_SECRET, tried first: a keyed provider, never committed)
-RPC_FALLBACK_URLS = "https://rpc-gateway.1delta.io/30,https://mycrypto.rsk.co"
+# KEYLESS (2026-12-06). RSK's public nodes do NOT serve eth_getLogs (JSON-RPC -32601);
+# Blockscout's keyless eth-rpc does, so it is the first backup and viem moves every
+# -32601 on to it (the fill index and on-chain cancels advance again; while no endpoint
+# serves logs, /health reports `logsUnsupported: true` and the filler alerts).
+# rpc-gateway.1delta.io is OUT: it fronts thirdweb, which answers eth_call and eth_getLogs
+# with HTTP 429. The book leads with mycrypto.rsk.co and the filler with public-node.rsk.co,
+# so the two do not share one endpoint's rate limit (2026-10-13: shared 429s made
+# POST /orders fail). A secret RPC_URL_SECRET / RPC_FALLBACK_URLS_SECRET still goes first.
+RPC_URL = "https://mycrypto.rsk.co"
+RPC_FALLBACK_URLS = "https://rootstock.blockscout.com/api/eth-rpc,https://public-node.rsk.co"
 RPC_MULTICALL = "1"
 # Optional Durable Object location hint, e.g. "wnam" (near the public Rootstock RPCs).
 # Only affects where the object is first CREATED; an existing object never moves.

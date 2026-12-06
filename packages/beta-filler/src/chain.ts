@@ -419,6 +419,21 @@ export interface ConnectOptions {
   retryCount?: number;
 }
 
+/**
+ * Which errors END a fallback walk instead of moving to the next endpoint: a revert is the
+ * chain's answer, and every endpoint gives the same one. viem's default recognises only
+ * Ethereum's "execution reverted"; RSKj says "VM Exception while processing transaction:
+ * transaction reverted" (code -32015), so every Rootstock revert — a fill preview before
+ * its auction, a quoter probe — walked the whole list, timeouts and 429s included, and the
+ * error that surfaced was the LAST endpoint's, not the primary's (2026-12-06). User and
+ * wallet rejections end it too, as in viem.
+ */
+export function fallbackShouldThrow(err: Error): boolean {
+  const e = err as Error & { code?: unknown };
+  if (e.code === -32015 || e.code === 4001 || e.code === -32003 || e.code === 5000) return true;
+  return /VM Exception while processing transaction|execution reverted/i.test(e.message ?? "");
+}
+
 export function connect(cfg: Config, opts: ConnectOptions = {}): Chain {
   const chain = defineChain({
     id: cfg.chainId,
@@ -439,7 +454,7 @@ export function connect(cfg: Config, opts: ConnectOptions = {}): Chain {
   // Primary first; on an error or timeout the next endpoint answers (viem `fallback`,
   // unranked: the order is the operator's).
   const urls = [cfg.rpcUrl, ...(cfg.rpcFallbackUrls ?? []).filter((u) => u !== cfg.rpcUrl)];
-  const transport = urls.length > 1 ? fallback(urls.map(one), { rank: false }) : one(cfg.rpcUrl);
+  const transport = urls.length > 1 ? fallback(urls.map(one), { rank: false, shouldThrow: fallbackShouldThrow }) : one(cfg.rpcUrl);
   return {
     pub: createPublicClient({ chain, transport, ...(cfg.rpcMulticall ? { batch: { multicall: { wait: 16 } } } : {}) }) as PublicClient,
     account,

@@ -8,9 +8,9 @@
 #   ADMIN_TOKEN        bearer token for every admin route (openssl rand -hex 32)
 #   ALERT_WEBHOOK_URL  Slack incoming-webhook URL, or Telegram's
 #                      https://api.telegram.org/bot<token>/sendMessage (see ALERT_FORMAT)
-#   RPC_URL_SECRET     recommended: a keyed Rootstock RPC, read in preference to the
-#                      RPC_URL var below (so the var line can stay — a var and a
-#                      secret cannot share a name)
+#   RPC_URL_SECRET     optional (unset since 2026-12-06): a keyed Rootstock RPC, read in
+#                      preference to the RPC_URL var below (a var and a secret cannot
+#                      share a name)
 #   ORDERBOOK_BINDING_KEY  optional: the orderbook's BINDING_KEY, so its rate limiter
 #                      bills the filler its own bucket instead of "unknown"
 #   QUOTE_BINDING_KEY  recommended: shared with the app's Pages worker (its
@@ -66,16 +66,17 @@ ADMIN_ALLOW_WORKERS_DEV = "false"
 
 # ── chain / deployment ──────────────────────────────────────────────────────
 CHAIN_ID = "30"
-# Fallback only: set the RPC_URL_SECRET secret to a keyed provider (the public node
-# rate-limits — a 45 s HTTP 429 brownout is a tested failure mode — and the filler
-# makes tens of thousands of calls a day).
-RPC_URL = "https://rpc-gateway.1delta.io/30"
-# Primary: the RPC_URL_SECRET secret (dRPC, set 2026-10-14) when present, else RPC_URL.
-# Tried in order when the primary errors or times out (2026-10-12: public-node.rsk.co
-# and mycrypto.rsk.co went dark — every quote waited 10–30 s and came back 422). A short
-# per-request timeout so a dead endpoint costs seconds, not the whole quote.
-# (+ the secret RPC_FALLBACK_URLS_SECRET, tried first: a keyed provider, never committed)
-RPC_FALLBACK_URLS = "https://rpc-gateway.1delta.io/30,https://public-node.rsk.co,https://mycrypto.rsk.co"
+# KEYLESS since 2026-12-06: RSK's own public node, then its second public node, then dRPC's
+# keyless endpoint. Probed that day: all three serve every call the filler makes (eth_call
+# with revert data, estimateGas, the pending nonce, minimumGasPrice, sendRawTransaction),
+# 80 sequential / 60 parallel eth_calls without a 429. The keyed dRPC (RPC_URL_SECRET,
+# lb.drpc.live) was DELETED: spot fills failed on reverts that no other endpoint gave.
+# rpc-gateway.1delta.io is OUT: it fronts thirdweb, which answers eth_call with HTTP 429.
+# The public node has browned out before (2026-10-12; a 45 s 429 is a tested failure mode),
+# hence the fallbacks; a short per-request timeout keeps a dead endpoint to seconds.
+# A secret RPC_URL_SECRET still wins over RPC_URL if one is ever set again.
+RPC_URL = "https://public-node.rsk.co"
+RPC_FALLBACK_URLS = "https://mycrypto.rsk.co,https://rootstock.drpc.org"
 RPC_TIMEOUT_MS = "6000"
 # Concurrent eth_call reads merge into one Multicall3 call (balances, allowances, lens
 # reads); simulations / previews with a sender are never merged.
