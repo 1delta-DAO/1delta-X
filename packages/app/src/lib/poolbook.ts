@@ -1,6 +1,7 @@
 import { sushiEndpoint, type ChainConfig } from "../config/chains";
 import { assertPoolTokens, hopOfPool, hubsOf, isSynthetic, pinnedToken, primaryPool, type Market, type PoolRef } from "../config/markets";
 import { fetchPoolLiquidity, fetchPoolMeta, type PoolMeta, type TokenRef } from "./oku";
+import { fetchPoolMetaOnChain, fetchPoolOnChain } from "./poolchain";
 import { fetchSushiPool } from "./sushi";
 import { DEX_SOURCE, type Level, type PoolBook, type Venue } from "./types";
 import { buildLadder, type PoolLiquidity } from "./univ3";
@@ -42,38 +43,76 @@ function stepOf(levels: Level[], mid: number): number {
   return Math.min(Math.max(median, mid * 1e-6), mid * 0.002);
 }
 
-/** Pool identity and liquidity, whichever indexer serves this venue. */
+/**
+ * An indexer that just failed is skipped for this long, the pool read from the chain
+ * instead (lib/poolchain): retrying a dead indexer on every 12 s poll only delays the
+ * fallback, and the chain read is cached on its own.
+ */
+export const INDEXER_BACKOFF_MS = 5 * 60_000;
+const indexerDownUntil = new Map<string, number>();
+
+/**
+ * The indexer first; when it fails (or failed within {@link INDEXER_BACKOFF_MS}), the
+ * chain. The chain's answer is the pool itself, so it needs no identity check beyond the
+ * pinned-token one every caller already runs.
+ */
+async function indexerOrChain<T>(source: string, signal: AbortSignal | undefined, indexer: () => Promise<T>, chain: () => Promise<T>): Promise<T> {
+  if ((indexerDownUntil.get(source) ?? 0) > Date.now()) return chain();
+  try {
+    return await indexer();
+  } catch (e) {
+    if (signal?.aborted) throw e;
+    indexerDownUntil.set(source, Date.now() + INDEXER_BACKOFF_MS);
+    try {
+      return await chain();
+    } catch (c) {
+      throw new Error(`${e instanceof Error ? e.message : String(e)}; on-chain fallback: ${c instanceof Error ? c.message.split("\n")[0] : String(c)}`);
+    }
+  }
+}
+
+/** Tests: forget indexer outages. */
+export function resetIndexerBackoff(): void {
+  indexerDownUntil.clear();
+}
+
+/** Pool identity and liquidity, whichever indexer serves this venue, else the chain. */
 async function fetchPool(
   ref: PoolRef,
   chain: ChainConfig,
   signal?: AbortSignal,
 ): Promise<{ meta: PoolMeta; liquidity: PoolLiquidity }> {
+  const onChain = () => fetchPoolOnChain(chain, ref.address);
   if (ref.dex === "sushiswap-v3") {
     const endpoint = sushiEndpoint(chain.chainId);
-    if (!endpoint) throw new Error("no SushiSwap subgraph for this chain (set VITE_GRAPH_KEY)");
-    const { meta, liquidity } = await fetchSushiPool(endpoint, ref.address, signal);
-    return { meta, liquidity };
+    if (!endpoint) return onChain();
+    return indexerOrChain("sushi", signal, () => fetchSushiPool(endpoint, ref.address, signal), onChain);
   }
-  if (!chain.oku) throw new Error("Oku does not index this chain");
-  const [meta, liquidity] = await Promise.all([
-    fetchPoolMeta(chain.oku, ref.address, signal),
-    fetchPoolLiquidity(chain.oku, ref.address, signal),
-  ]);
-  return { meta, liquidity };
+  if (!chain.oku) return onChain();
+  return indexerOrChain(
+    "oku",
+    signal,
+    async () => {
+      const [meta, liquidity] = await Promise.all([fetchPoolMeta(chain.oku, ref.address, signal), fetchPoolLiquidity(chain.oku, ref.address, signal)]);
+      return { meta, liquidity };
+    },
+    onChain,
+  );
 }
 
-/** One pool's identity, from whichever indexer serves its venue. */
+/** One pool's identity, from whichever indexer serves its venue, else the chain. */
 export async function fetchPoolIdentity(
   ref: PoolRef,
   chain: ChainConfig,
   signal?: AbortSignal,
 ): Promise<PoolMeta> {
+  const onChain = () => fetchPoolMetaOnChain(chain, ref.address);
   if (ref.dex === "sushiswap-v3") {
     const endpoint = sushiEndpoint(chain.chainId);
-    if (!endpoint) throw new Error("no SushiSwap subgraph for this chain (set VITE_GRAPH_KEY)");
-    return (await fetchSushiPool(endpoint, ref.address, signal)).meta;
+    if (!endpoint) return onChain();
+    return indexerOrChain("sushi", signal, async () => (await fetchSushiPool(endpoint, ref.address, signal)).meta, onChain);
   }
-  return fetchPoolMeta(chain.oku, ref.address, signal);
+  return indexerOrChain("oku", signal, () => fetchPoolMeta(chain.oku, ref.address, signal), onChain);
 }
 
 /**
