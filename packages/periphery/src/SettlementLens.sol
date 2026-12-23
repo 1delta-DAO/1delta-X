@@ -603,11 +603,12 @@ contract SettlementLens {
         );
     }
 
-    /// @dev {Base._runInvariants}' VAL-1 rule: invariants present, no output leg, and
-    ///      `filler` is not the order's named `exclusiveFiller` — the settler reverts.
+    /// @dev {Base._runInvariants}' VAL-1 rule: invariants present, no DELIVERING output
+    ///      leg ({OrderGates.hasOutput} — a zero-amount leg is not one), and `filler`
+    ///      is not the order's named `exclusiveFiller` — the settler reverts.
     function _receiptNeedsNamedFiller(Order calldata order, address filler) private pure returns (bool) {
         return filler != order.exclusiveFiller && PackedArrays.countUnchecked(order.invariants) != 0
-            && PackedArrays.validateFixed(order.legsOut, PackedArrays.LEG_OUT_STRIDE) == 0;
+            && !OrderGates.hasOutput(order, false);
     }
 
     /// @dev Whether any item carries a PRE-FUNDED leg-reference descriptor — word 0

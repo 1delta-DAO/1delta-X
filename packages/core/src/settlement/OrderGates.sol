@@ -140,10 +140,7 @@ library OrderGates {
         bool buy = order.side() == OrderSide.BUY;
         // Validated first, so the raw walks below stay inside the signed blobs.
         uint256 nIn = PackedArrays.validateFixed(order.legsIn, PackedArrays.LEG_IN_STRIDE);
-        uint256 nOut = buy ? 0 : PackedArrays.validateFixed(order.legsOut, PackedArrays.LEG_OUT_STRIDE);
         bytes calldata legsIn = order.legsIn;
-        bytes calldata legsOut = order.legsOut;
-        address maker = order.maker;
         uint256 floor = Proportional.SENTINEL_FLOOR; // not assembly-addressable as a constant
         // Raw walks over the packed layout ({PackedArrays}: count byte, then LegIn =
         // token(20) | start(32) | end(32) at stride 84, LegOut = token(20) | start(32) |
@@ -165,17 +162,36 @@ library OrderGates {
                     break
                 }
             }
-            // A SELL output carries it only if addressed to the maker (0 or maker) AND
-            // non-zero: `start == 0` prices to 0 (`end <= start`), which
-            // {Pricing.outputAt}'s `amt != 0` guard never lifts.
-            if iszero(has) {
-                p := add(legsOut.offset, 1)
-                for { let e := add(p, mul(nOut, 104)) } lt(p, e) { p := add(p, 104) } {
-                    let to := shr(96, calldataload(add(p, 84)))
-                    if and(or(iszero(to), eq(to, maker)), iszero(iszero(calldataload(add(p, 20))))) {
-                        has := 1
-                        break
-                    }
+        }
+        // A SELL output carries it only if addressed to the maker (0 or maker) AND
+        // non-zero: `start == 0` prices to 0 (`end <= start`), which
+        // {Pricing.outputAt}'s `amt != 0` guard never lifts.
+        if (!has && !buy) has = hasOutput(order, true);
+    }
+
+    /// @notice Whether `order` signs an output leg that actually DELIVERS something:
+    ///         a non-zero `start`, and — with `toMaker` — addressed to the maker
+    ///         (recipient 0 or the maker itself).
+    /// @dev    The one core definition of "this leg is a real delivery", shared by
+    ///         {_overrideHasCarrier} (`toMaker`: only a maker leg carries a premium)
+    ///         and {SettlementBase._runInvariants} (any recipient: a pre-funded MAKE
+    ///         leg is addressed to its module, and is still the maker's receipt).
+    ///         COUNTING legs instead was the 2026-12 receipt-guard bypass: a
+    ///         zero-amount leg lifted the named-filler rule while delivering nothing.
+    ///         A raw walk for the same reason as above (stride 104, `start` at +20,
+    ///         `recipient` at +84).
+    function hasOutput(Order calldata order, bool toMaker) internal pure returns (bool has) {
+        uint256 n = PackedArrays.validateFixed(order.legsOut, PackedArrays.LEG_OUT_STRIDE);
+        bytes calldata legsOut = order.legsOut;
+        address maker = order.maker;
+        /// @solidity memory-safe-assembly
+        assembly {
+            let p := add(legsOut.offset, 1)
+            for { let e := add(p, mul(n, 104)) } lt(p, e) { p := add(p, 104) } {
+                let to := shr(96, calldataload(add(p, 84)))
+                if and(or(iszero(toMaker), or(iszero(to), eq(to, maker))), iszero(iszero(calldataload(add(p, 20))))) {
+                    has := 1
+                    break
                 }
             }
         }

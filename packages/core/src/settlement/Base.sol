@@ -1261,10 +1261,18 @@ abstract contract Base is Signatures {
         // an output leg (pre-funded MAKE references one). An order with an output leg
         // is untouched: the leg is the receipt, the invariant an extra floor. The
         // shipped invariants also enforce this themselves ({InvariantReceiptGuard}).
+        //
+        // "An output leg" means one that DELIVERS — a non-zero `start`
+        // ({OrderGates.hasOutput}). Counting legs let a zero-amount leg lift the
+        // rule while delivering nothing (2026-12 report). The recipient is NOT
+        // examined here: a pre-funded MAKE leg is addressed to its module and is the
+        // maker's receipt, and core cannot tell that from a leg paying a third party
+        // without walking the items — a maker who signs ONLY a fee leg has priced the
+        // order at that fee as far as core can see. The shipped invariants are
+        // stricter ({InvariantReceiptGuard} / {ReceiptLegs}: a receipt leg), and so
+        // are `SettlementLens.validateOrder` and the SDK's `packOrder`.
         if (len != 0 && filler != order.exclusiveFiller) {
-            if (PackedArrays.validateFixed(order.legsOut, PackedArrays.LEG_OUT_STRIDE) == 0) {
-                revert OrderGates.NotExclusiveFiller();
-            }
+            if (!OrderGates.hasOutput(order, false)) revert OrderGates.NotExclusiveFiller();
         }
         uint256 cursor = PackedArrays.recordsStart();
         for (uint256 i; i < len;) {

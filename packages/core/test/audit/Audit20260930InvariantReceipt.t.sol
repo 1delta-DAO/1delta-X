@@ -5,7 +5,7 @@ import {PackedEncode} from "../shared/PackedEncode.sol";
 import {MockSettlementBase, MockERC20} from "../shared/MockSettlementBase.t.sol";
 
 import {IOrderValidator} from "@core/interfaces/IOrderValidator.sol";
-import {Order, Validator} from "@core/settlement/Settlement.sol";
+import {Order, Validator, LegOut} from "@core/settlement/Settlement.sol";
 import {OrderGates} from "@core/settlement/OrderGates.sol";
 
 /// @dev A THIRD-PARTY end-state invariant — not one of the shipped validators, so it
@@ -128,5 +128,78 @@ contract Audit20260930InvariantReceiptTest is MockSettlementBase {
         settlement.fill(o, sig, PAY);
         assertEq(tB.balanceOf(maker), WANT, "delivered");
         assertEq(tA.balanceOf(solver), PAY, "paid");
+    }
+
+    // ── 2026-12 report: the rule counted legs, so a leg that delivers nothing lifted it ──
+
+    /// @dev A ZERO-AMOUNT output leg is not a receipt: the open filler is refused
+    ///      exactly as on the empty-`legsOut` shape.
+    function test_zeroAmountLeg_doesNotLiftNamedFillerRule() public {
+        _fundMaker(PAY);
+        tB.mint(maker, WANT);
+        Order memory o = _purchase(6, address(0));
+        o.legsOut = _legsOut1(address(tB), 0);
+        bytes memory sig = _sign(o);
+
+        vm.prank(solver);
+        vm.expectRevert(OrderGates.NotExclusiveFiller.selector);
+        settlement.fill(o, sig, PAY);
+        assertEq(tA.balanceOf(maker), PAY, "maker's payment untouched");
+    }
+
+    /// @dev Every leg zero, several of them — still nothing delivered.
+    function test_allZeroLegs_doNotLift_butOneRealLegDoes() public {
+        _fundMaker(PAY);
+        tB.mint(maker, WANT);
+        LegOut[] memory legs = new LegOut[](2);
+        legs[0] = LegOut({token: address(tB), start: 0, end: 0, recipient: address(0)});
+        legs[1] = LegOut({token: address(tB), start: 0, end: 0, recipient: address(0xFEE)});
+        Order memory o = _purchase(7, address(0));
+        o.legsOut = PackedEncode.legsOut(legs);
+        bytes memory sig = _sign(o);
+        vm.prank(solver);
+        vm.expectRevert(OrderGates.NotExclusiveFiller.selector);
+        settlement.fill(o, sig, PAY);
+
+        // A real leg anywhere in the array is a delivery (not only at index 0).
+        legs[1] = LegOut({token: address(tB), start: WANT, end: 0, recipient: address(0)});
+        Order memory ok = _purchase(8, address(0));
+        ok.legsOut = PackedEncode.legsOut(legs);
+        sig = _sign(ok);
+        tB.mint(solver, WANT);
+        _solverApprove(address(settlement), address(tB), WANT);
+        vm.prank(solver);
+        settlement.fill(ok, sig, PAY);
+        assertEq(tB.balanceOf(maker), 2 * WANT, "delivered");
+    }
+
+    /// @dev The zero-leg order is still fillable by its named filler.
+    function test_zeroAmountLeg_namedFillerStillFills() public {
+        _fundMaker(PAY);
+        tB.mint(maker, WANT);
+        Order memory o = _purchase(9, namedFiller);
+        o.legsOut = _legsOut1(address(tB), 0);
+        bytes memory sig = _sign(o);
+        vm.prank(namedFiller);
+        settlement.fill(o, sig, PAY);
+        assertEq(tA.balanceOf(namedFiller), PAY, "the named filler is paid");
+    }
+
+    /// @dev DOCUMENTED LIMIT, pinned so it cannot change silently: core does not
+    ///      examine the RECIPIENT. A non-zero leg to a third party (a fee) is a
+    ///      delivery as far as core can tell, so a THIRD-PARTY invariant with only
+    ///      such a leg is open-fillable. The shipped invariants refuse it
+    ///      ({InvariantReceiptGuard}); the lens and the SDK flag it.
+    function test_feeOnlyLeg_coreDoesNotExamineRecipient() public {
+        _fundMaker(PAY);
+        tB.mint(maker, WANT);
+        Order memory o = _purchase(10, address(0));
+        o.legsOut = PackedEncode.oneLegOut(address(tB), 1, 0, address(0xFEE));
+        bytes memory sig = _sign(o);
+        tB.mint(solver, 1);
+        _solverApprove(address(settlement), address(tB), 1);
+        vm.prank(solver);
+        settlement.fill(o, sig, PAY);
+        assertEq(tA.balanceOf(solver), PAY);
     }
 }
