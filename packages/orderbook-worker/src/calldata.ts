@@ -1,4 +1,12 @@
-import { AGGREGATOR_FILL_SOLVER_ABI, hashOrderStruct, SETTLEMENT_ABI, unpackOrder, type Order, type WireOrder } from "@1delta-x/sdk";
+import {
+  AGGREGATOR_FILL_SOLVER_ABI,
+  hashOrderStruct,
+  SETTLEMENT_ABI,
+  SETTLEMENT_LEGACY_ABI,
+  unpackOrder,
+  type Order,
+  type WireOrder,
+} from "@1delta-x/sdk";
 import { decodeFunctionData, type Hex } from "viem";
 
 /**
@@ -12,7 +20,10 @@ import { decodeFunctionData, type Hex } from "viem";
  */
 export function orderFromCalldata(input: Hex, orderHash: string): Order | null {
   const want = orderHash.toLowerCase();
-  for (const abi of [AGGREGATOR_FILL_SOLVER_ABI, SETTLEMENT_ABI] as const) {
+  // SETTLEMENT_LEGACY_ABI: the live pre-audit Settlement still has functions the
+  // current source dropped (the 4-arg `batchFill`); a fill sent through one must
+  // keep its order too.
+  for (const abi of [AGGREGATOR_FILL_SOLVER_ABI, SETTLEMENT_ABI, SETTLEMENT_LEGACY_ABI] as const) {
     let args: unknown;
     try {
       args = decodeFunctionData({ abi, data: input }).args;

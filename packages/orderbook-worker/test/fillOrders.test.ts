@@ -1,5 +1,5 @@
 import { runDurableObjectAlarm, runInDurableObject } from "cloudflare:test";
-import { AGGREGATOR_FILL_SOLVER_ABI, hashOrderStruct, orderFromJson, orderToJson, packOrder, SETTLEMENT_ABI } from "@1delta-x/sdk";
+import { AGGREGATOR_FILL_SOLVER_ABI, hashOrderStruct, orderFromJson, orderToJson, packOrder, SETTLEMENT_ABI, SETTLEMENT_LEGACY_ABI } from "@1delta-x/sdk";
 import { encodeFunctionData, zeroAddress, type Hex } from "viem";
 import { beforeEach, describe, expect, it } from "vitest";
 
@@ -127,6 +127,23 @@ describe("the alarm decodes a lost order from the fill tx's calldata", () => {
     const calls = world.txInputCalls;
     await runDurableObjectAlarm(book);
     expect(world.txInputCalls).toBe(calls);
+  });
+
+  // The live pre-audit Settlement has a 4-arg `batchFill` the current source (and
+  // SETTLEMENT_ABI) no longer carries; a fill sent through it still decodes.
+  it("a legacy 4-arg batchFill, which only the pre-audit deployment has", async () => {
+    const { book, o } = await orphan(TX);
+    world.txInputs.set(
+      TX,
+      encodeFunctionData({
+        abi: SETTLEMENT_LEGACY_ABI,
+        functionName: "batchFill",
+        args: [[packOrder(o.order)], ["0x"], [1_000n], false],
+      }),
+    );
+    await runDurableObjectAlarm(book);
+    const [row] = await fillsOf(book);
+    expect(hashOrderStruct(orderFromJson(row!.order)).toLowerCase()).toBe(o.hash);
   });
 
   it("an AggregatorFillSolver executeFill", async () => {

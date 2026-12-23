@@ -488,6 +488,33 @@ export const SETTLEMENT_ABI = [
 /// settlement's `fillWithPermit`, so this is the rest: on-chain grants, the taker
 /// book, the one-shot `permitTake`, strict mode and combined revocation). Tuple
 /// component order matches `IPermit3.sol` exactly.
+/**
+ * Settlement functions that exist ONLY on deployments made before 2026-12 (the
+ * pre-audit Rootstock beta among them) and were deleted from the source since.
+ * DECODE-ONLY: a reader of historic or third-party fill calldata tries this beside
+ * {@link SETTLEMENT_ABI}. Nothing in the SDK encodes against it.
+ *
+ *   batchFill (4-arg)  no price floors, no taker blobs — removed to pay for
+ *                      `cancelOrdersWithSig`; the 6-arg form is on every deployment.
+ */
+export const SETTLEMENT_LEGACY_ABI = [
+  {
+    type: "function",
+    name: "batchFill",
+    stateMutability: "nonpayable",
+    inputs: [
+      { ...orderArg, name: "orders", type: "tuple[]" },
+      { name: "sigs", type: "bytes[]" },
+      { name: "fillAmounts", type: "uint256[]" },
+      { name: "revertIfIncomplete", type: "bool" },
+    ],
+    outputs: [
+      { name: "fillAmountsOut", type: "uint256[][]" },
+      { name: "success", type: "bool[]" },
+    ],
+  },
+] as const;
+
 export const PERMIT3_ABI = [
   // ── Token book ──
   {
