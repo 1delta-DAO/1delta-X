@@ -28,7 +28,9 @@ interface IEveryEntry {
         Order[] calldata orders,
         bytes[] calldata sigs,
         uint256[] calldata fillAmounts,
-        bool revertIfIncomplete
+        bool revertIfIncomplete,
+        uint256[] calldata minBumpBps,
+        bytes[] calldata takerDatas
     ) external returns (uint256[][] memory, bool[] memory);
     function matchSettle(MatchPlan calldata p)
         external
@@ -271,7 +273,10 @@ contract CallbackScenariosTest is MockSettlementBase {
 
     function test_reenter_batchFill_blocked() public {
         _reenters(
-            abi.encodeCall(IEveryEntry.batchFill, (new Order[](0), new bytes[](0), new uint256[](0), false))
+            abi.encodeCall(
+                IEveryEntry.batchFill,
+                (new Order[](0), new bytes[](0), new uint256[](0), false, new uint256[](0), new bytes[](0))
+            )
         );
     }
 

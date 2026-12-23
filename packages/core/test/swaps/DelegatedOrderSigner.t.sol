@@ -262,7 +262,7 @@ contract DelegatedOrderSignerTest is CoreSettlementBase {
 
         vm.warp(dl + 1);
         vm.prank(solver);
-        vm.expectRevert(Signatures.SignerPermitExpired.selector);
+        vm.expectRevert(Signatures.PermitExpired.selector);
         settlement.setOrderSignerWithSig(maker, delegate, type(uint256).max, _pn(delegate, 7), dl, permit);
     }
 

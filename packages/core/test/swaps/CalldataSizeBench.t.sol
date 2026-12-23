@@ -99,7 +99,7 @@ contract CalldataSizeBenchTest is MockSettlementBase {
         as_[0] = SELL_IN;
         vm.prank(solver);
         g = gasleft();
-        settlement.batchFill(os, ss, as_, true);
+        settlement.batchFill(os, ss, as_, true, new uint256[](os.length), new bytes[](os.length));
         uint256 bounced = g - gasleft();
 
         c2.log("direct fill / via self-call / overhead", direct, bounced, bounced - direct);

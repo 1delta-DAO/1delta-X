@@ -3,7 +3,7 @@ import type { CurvePoint, Erc2612Permit, Item, LegIn, LegOut, Order, PermitBatch
 import { ItemOp, OrderSide } from "@1delta-x/sdk";
 import { bytesToBigInt, bytesToHex, getAddress, hexToBytes, zeroAddress, type Address, type Hex } from "viem";
 
-import type { FillNotice, OrderAnnounce, OrderReplace, SignedSoftCancel } from "../messages";
+import type { FillNotice, OrderAnnounce, OrderReplace, SignedCancelOrders, SignedSoftCancel } from "../messages";
 import { SCHEMA, StreamKind } from "./schema";
 
 // ──────────────────── schema (parsed once, at load) ────────────────────
@@ -13,6 +13,7 @@ root.resolveAll();
 const P = "onedelta.orderbook.v1.";
 const OrderAnnounceT = root.lookupType(`${P}OrderAnnounce`);
 const SoftCancelT = root.lookupType(`${P}SoftCancel`);
+const CancelOrdersT = root.lookupType(`${P}CancelOrders`);
 const OrderReplaceT = root.lookupType(`${P}OrderReplace`);
 const FillNoticeT = root.lookupType(`${P}FillNotice`);
 const OrderListT = root.lookupType(`${P}OrderList`);
@@ -70,6 +71,7 @@ interface PbPermitBatch { tokens: PbTokenPermit[]; takers: PbTakerPermit[]; nonc
 interface PbErc2612Permit { token: Uint8Array; spender: Uint8Array; value: Uint8Array; nonce: Uint8Array; deadline: Uint8Array; v: number; r: Uint8Array; s: Uint8Array }
 interface PbOrderAnnounce { order: PbOrder; sig: Uint8Array; permitBatch?: PbPermitBatch | null; sigless: boolean; erc2612Permit?: PbErc2612Permit | null }
 interface PbSoftCancel { maker: Uint8Array; orderHashes: Uint8Array[]; issuedAt: Uint8Array; expiry: Uint8Array; sig: Uint8Array }
+interface PbCancelOrders { maker: Uint8Array; nonces: Uint8Array[]; deadline: Uint8Array; sig: Uint8Array }
 interface PbOrderReplace { cancel: PbSoftCancel; announce: PbOrderAnnounce; replaces: Uint8Array }
 interface PbFillNotice { orderHash: Uint8Array; filler: Uint8Array }
 
@@ -246,6 +248,34 @@ export function decodeSoftCancel(b: Uint8Array): SignedSoftCancel {
   return protoToSoftCancel(SoftCancelT.decode(b) as unknown as PbSoftCancel);
 }
 
+function cancelOrdersToProto(c: SignedCancelOrders): PbCancelOrders {
+  return {
+    maker: addrToBytes(c.cancel.maker),
+    // Minimal big-endian, so nonce 0 is the EMPTY bytes value — which protobuf
+    // keeps as an element of a repeated field, so the count and order survive.
+    nonces: c.cancel.nonces.map(u256ToBytes),
+    deadline: u256ToBytes(c.cancel.deadline),
+    sig: hexToU8(c.sig),
+  };
+}
+function protoToCancelOrders(p: PbCancelOrders): SignedCancelOrders {
+  return {
+    cancel: {
+      maker: bytesToAddr(p.maker),
+      nonces: (p.nonces ?? []).map(bytesToU256),
+      deadline: bytesToU256(p.deadline),
+    },
+    sig: u8ToHex(p.sig),
+  };
+}
+
+export function encodeCancelOrders(c: SignedCancelOrders): Uint8Array {
+  return CancelOrdersT.encode(cancelOrdersToProto(c) as object).finish();
+}
+export function decodeCancelOrders(b: Uint8Array): SignedCancelOrders {
+  return protoToCancelOrders(CancelOrdersT.decode(b) as unknown as PbCancelOrders);
+}
+
 export function encodeOrderReplace(r: OrderReplace): Uint8Array {
   const p: PbOrderReplace = {
     cancel: softCancelToProto(r.cancel),
@@ -287,13 +317,15 @@ export type StreamMessage =
   | { kind: StreamKind.SNAPSHOT; orders: OrderAnnounce[] }
   | { kind: StreamKind.ADD; order: OrderAnnounce }
   | { kind: StreamKind.CANCEL; cancel: SignedSoftCancel }
-  | { kind: StreamKind.REPLACE; replace: OrderReplace };
+  | { kind: StreamKind.REPLACE; replace: OrderReplace }
+  | { kind: StreamKind.ONCHAIN_CANCEL; onchainCancel: SignedCancelOrders };
 
 export function encodeStreamMessage(m: StreamMessage): Uint8Array {
   const obj =
     m.kind === StreamKind.SNAPSHOT ? { kind: m.kind, orders: m.orders.map(announceToProto) }
     : m.kind === StreamKind.ADD ? { kind: m.kind, order: announceToProto(m.order) }
     : m.kind === StreamKind.CANCEL ? { kind: m.kind, cancel: softCancelToProto(m.cancel) }
+    : m.kind === StreamKind.ONCHAIN_CANCEL ? { kind: m.kind, onchainCancel: cancelOrdersToProto(m.onchainCancel) }
     : {
         kind: m.kind,
         replace: {
@@ -307,7 +339,7 @@ export function encodeStreamMessage(m: StreamMessage): Uint8Array {
 export function decodeStreamMessage(b: Uint8Array): StreamMessage {
   const p = StreamMessageT.decode(b) as unknown as {
     kind: number; orders?: PbOrderAnnounce[]; order?: PbOrderAnnounce | null;
-    cancel?: PbSoftCancel | null; replace?: PbOrderReplace | null;
+    cancel?: PbSoftCancel | null; replace?: PbOrderReplace | null; onchainCancel?: PbCancelOrders | null;
   };
   const kind = toNum(p.kind) as StreamKind;
   if (kind === StreamKind.ADD) {
@@ -317,6 +349,10 @@ export function decodeStreamMessage(b: Uint8Array): StreamMessage {
   if (kind === StreamKind.CANCEL) {
     if (!p.cancel) throw new Error("StreamMessage CANCEL missing cancel");
     return { kind, cancel: protoToSoftCancel(p.cancel) };
+  }
+  if (kind === StreamKind.ONCHAIN_CANCEL) {
+    if (!p.onchainCancel) throw new Error("StreamMessage ONCHAIN_CANCEL missing cancel");
+    return { kind, onchainCancel: protoToCancelOrders(p.onchainCancel) };
   }
   if (kind === StreamKind.REPLACE) {
     if (!p.replace?.cancel || !p.replace?.announce) throw new Error("StreamMessage REPLACE missing halves");

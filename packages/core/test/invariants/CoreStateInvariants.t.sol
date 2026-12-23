@@ -69,7 +69,7 @@ contract CoreStateInvariants is MockSettlementBase {
         handler = new StateHandler();
         handler.init(permit3, settlement, tA, tB);
 
-        bytes4[] memory sel = new bytes4[](18);
+        bytes4[] memory sel = new bytes4[](19);
         sel[0] = StateHandler.doFill.selector;
         sel[1] = StateHandler.doFillSigless.selector;
         sel[2] = StateHandler.doFillAsDelegate.selector;
@@ -92,6 +92,8 @@ contract CoreStateInvariants is MockSettlementBase {
         // The netted walk with a pre-funded order forced into slot 0 and a targeted
         // "hoist one pre-funded item" schedule mutation (task 31).
         sel[17] = StateHandler.doMatchSettlePreFund.selector;
+        // The relayed nonce cancel (tasks/33).
+        sel[18] = StateHandler.doCancelWithSig.selector;
         targetSelector(FuzzSelector({addr: address(handler), selectors: sel}));
         targetContract(address(handler));
     }
@@ -274,6 +276,8 @@ contract CoreStateInvariants is MockSettlementBase {
         handler.doSetOrderSignerWithSig(0, 1, 0, 0); // relayed, correctly signed
         handler.doCancelOrder(5, 2); //        maker 2 cancels its own order 5
         handler.doCancelNonces(1, 4, 5); //    maker 1 cancels two nonces
+        handler.doCancelWithSig(2, 1, 2, 0); // maker 2's signed cancel, relayed by someone else
+        handler.doCancelWithSig(2, 3, 4, 1); // a FORGED one for maker 2: must write nothing
 
         assertGe(handler.fillsSettled(), 3, "no fill ever settled");
         assertEq(handler.matchesSettled(), 3, "the canonical matches did not settle");
@@ -282,7 +286,7 @@ contract CoreStateInvariants is MockSettlementBase {
         assertGe(handler.approvalsRecorded(), 1, "no approval was ever recorded");
         assertGe(handler.delegationsWritten(), 2, "no delegation was ever written");
         assertGe(handler.ordersCancelled(), 1, "no order was ever cancelled");
-        assertGe(handler.noncesCancelled(), 1, "no nonce was ever cancelled");
+        assertEq(handler.noncesCancelled(), 2, "the direct and the relayed nonce cancel did not both land");
 
         assertEq(settlement.filled(handler.orderHashes(5)), CANCELLED, "cancel sentinel not parked");
         assertEq(bytes(handler.fillViolation()).length, 0, handler.fillViolation());

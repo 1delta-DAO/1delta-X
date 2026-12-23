@@ -168,8 +168,13 @@ export function orderSignerPermitTypedData(permit: OrderSignerPermit, d: Deploym
 /** Default relay window for a nomination permit, in seconds. */
 export const ORDER_SIGNER_PERMIT_TTL_SECONDS = 3600n;
 
-/** Relay-window options shared by the nomination and revocation builders. */
-type PermitWindow = { deadline?: bigint; now?: bigint; ttlSeconds?: bigint };
+/**
+ * Relay-window options shared by every RELAYED maker permit — the nomination and
+ * revocation builders here and the signed on-chain cancel in `cancelsig.ts`. One
+ * shape because the settler has one gate for them (`Signatures._verifyPermit`:
+ * deadline, then the maker's own signature).
+ */
+export type PermitWindow = { deadline?: bigint; now?: bigint; ttlSeconds?: bigint };
 
 function permitDeadline(opts?: PermitWindow): bigint {
   const now = opts?.now ?? BigInt(Math.floor(Date.now() / 1000));

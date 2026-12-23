@@ -416,7 +416,7 @@ as a revocation, mirroring the direct setter. Because the relayer picks when a
 permit lands, anyone holding a stale *nomination* could turn it into a
 revocation — burning the delegate's permit word AND clearing a live direct
 nomination the maker had made in the meantime. Since F29 a permit with
-`0 < expiry < block.timestamp` reverts `SignerPermitExpired` and changes nothing;
+`0 < expiry < block.timestamp` reverts `PermitExpired` and changes nothing;
 a gasless revocation is spelled `expiry == 0` explicitly (the SDK's only
 spelling). Pinned by `test_relayedStalePermit_cannotRevokeALiveDelegate`.
 
@@ -427,7 +427,7 @@ The F29 check covered a permit landing *after* its own `expiry`, not one landing
 nominated the same delegate directly "until T+365d" overwrote the stored expiry
 and cut a live desk key short — and the relayer picks when a permit lands. So a
 relayed nomination whose `expiry` is below the stored `orderSignerExpiry` now
-reverts `SignerPermitExpired` too; the stored value stands. Shortening a delegate
+reverts `PermitExpired` too; the stored value stands. Shortening a delegate
 is the maker's own direct `setOrderSigner`, and ending one is a revocation. Pinned
 by `test_relayedShorterPermit_cannotCutALiveDelegate`, with
 `test_relayedLongerPermit_stillExtends` for the permitted direction.

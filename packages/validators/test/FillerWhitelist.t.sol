@@ -182,13 +182,13 @@ contract FillerWhitelistTest is MockSettlementBase {
         // Unlisted caller: the self-call threads OUTSIDER as the filler (not the
         // settlement's own address) → the order is skipped, not filled.
         vm.prank(outsider);
-        (, bool[] memory ok) = settlement.batchFill(orders, sigs, amts, false);
+        (, bool[] memory ok) = settlement.batchFill(orders, sigs, amts, false, new uint256[](orders.length), new bytes[](orders.length));
         assertFalse(ok[0], "unlisted batch caller skipped");
         assertEq(tB.balanceOf(maker), 0, "nothing delivered");
 
         // Listed caller: threads SOLVER → fills.
         vm.prank(solver);
-        (, ok) = settlement.batchFill(orders, sigs, amts, false);
+        (, ok) = settlement.batchFill(orders, sigs, amts, false, new uint256[](orders.length), new bytes[](orders.length));
         assertTrue(ok[0], "listed batch caller fills");
         assertEq(tB.balanceOf(maker), AMOUNT_OUT, "maker got output via batchFill");
     }

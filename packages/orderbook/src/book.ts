@@ -2,14 +2,14 @@ import { FILL_ONCE_BIT_INDEX, hashOrderStruct, isFillOnce, type Order } from "@1
 import type { Address, Hex } from "viem";
 
 import { checkAdmission, DEFAULT_ADMISSION, type AdmissionPolicy, type AdmissionVerdict } from "./admission";
-import { CancelVerifier, type CancelVerdict } from "./cancels";
+import { CancelVerifier, type CancelVerdict, type OnchainCancelVerifier } from "./cancels";
 import type { OrderbookConfig } from "./config";
-import { decodeOrderAnnounce, decodeOrderReplace, decodeSoftCancel, encodeOrderAnnounce } from "./proto/codec";
+import { decodeCancelOrders, decodeOrderAnnounce, decodeOrderReplace, decodeSoftCancel, encodeOrderAnnounce } from "./proto/codec";
 import { topicsFor } from "./topics";
 import type { Transport, Unsubscribe } from "./transport";
 import { OrderStatus, type Layer2Result, type Verifier } from "./verify";
 import { isOcoGroupLeg, type ChainEvent, type ChainWatcher } from "./watcher";
-import type { OrderAnnounce, OrderReplace, SignedSoftCancel } from "./messages";
+import type { OrderAnnounce, OrderReplace, SignedCancelOrders, SignedSoftCancel } from "./messages";
 
 export interface BookEntry {
   orderHash: Hex;
@@ -45,6 +45,20 @@ export interface BookOptions {
    * orders, and "I forgot to pass it" must not be a way to end up there.
    */
   cancelVerifier: CancelVerifier;
+  /**
+   * Verifies maker-signed ON-CHAIN cancels (`Settlement.cancelOrdersWithSig`).
+   * Optional: without it the book neither subscribes the on-chain-cancel topic nor
+   * accepts {@link Book.ingestOnchainCancel} — the right setting for a deployment
+   * whose Settlement predates the function.
+   */
+  onchainCancelVerifier?: OnchainCancelVerifier;
+  /**
+   * Signed on-chain cancels held at most, per maker (each blocks up to 256
+   * nonces until its deadline). Default 64; past it that maker's oldest goes.
+   */
+  maxOnchainCancelsPerMaker?: number;
+  /** Makers with held signed on-chain cancels, at most. Default 4,096; the longest-idle goes first. */
+  maxOnchainCancelMakers?: number;
   /**
    * Watches Settlement logs so cancellations evict immediately and with no RPC,
    * instead of waiting up to a full `revalidateMs` for the sweep to notice.
@@ -143,6 +157,15 @@ export class Book {
    */
   private readonly tombstones = new Map<string, SoftCancelTombstone>();
   private readonly pendingPerMaker = new Map<string, number>();
+  /**
+   * Signed on-chain cancels this node has verified and not yet seen land, by
+   * lower-cased maker, oldest first. Two jobs: they are the relay feed
+   * ({@link relayableCancels}), and until each one's deadline they keep its
+   * `(maker, nonce)` set off the book ({@link isNonceCancelPending}) — the order is
+   * still valid on-chain until the cancel is mined, so nothing else would stop a
+   * re-announce from re-listing it.
+   */
+  private readonly onchainCancels = new Map<string, SignedCancelOrders[]>();
 
   constructor(private readonly opts: BookOptions) {
     this.now = opts.now ?? (() => Math.floor(Date.now() / 1000));
@@ -156,7 +179,8 @@ export class Book {
   /** Backfill, subscribe to live orders + cancels, and start the re-check timer. */
   async start(): Promise<void> {
     const { transport, config } = this.opts;
-    const { orders, cancels, replaces } = topicsFor(config);
+    const { orders, cancels, replaces, onchainCancels } = topicsFor(config);
+    const signedCancels = this.opts.onchainCancelVerifier !== undefined;
 
     if (this.opts.backfill !== false && transport.queryHistory) {
       // RETRACTIONS TOO, AND CANCELS FIRST (audit 2026-09-30 G-TS_FILLER-3).
@@ -175,6 +199,11 @@ export class Book {
       const retractions = this.opts.backfillRetractions ?? true;
       if (retractions) {
         for (const bytes of await transport.queryHistory(cancels)) await this.ingestCancelBytes(bytes);
+        // Same reason, same order: a signed on-chain cancel that has not landed yet
+        // must be in place before the orders it retracts replay.
+        if (signedCancels) {
+          for (const bytes of await transport.queryHistory(onchainCancels)) await this.ingestOnchainCancelBytes(bytes);
+        }
       }
       const history = await transport.queryHistory(orders);
       for (const bytes of history) await this.ingestAnnounceBytes(bytes);
@@ -185,6 +214,9 @@ export class Book {
 
     this.unsubs.push(await transport.subscribe(orders, (b) => void this.ingestAnnounceBytes(b)));
     this.unsubs.push(await transport.subscribe(cancels, (b) => void this.ingestCancelBytes(b)));
+    if (signedCancels) {
+      this.unsubs.push(await transport.subscribe(onchainCancels, (b) => void this.ingestOnchainCancelBytes(b)));
+    }
     // Replaces have their own topic — see {replaceTopic} for why they cannot share
     // the order topic.
     this.unsubs.push(await transport.subscribe(replaces, (b) => void this.ingestReplaceBytes(b)));
@@ -232,6 +264,30 @@ export class Book {
     const t = this.tombstones.get(tombKey(orderHash, maker));
     return t !== undefined && t.until > BigInt(this.now());
   }
+  /**
+   * Is a verified, not-yet-expired signed on-chain cancel of `maker` covering
+   * `nonce` held here? True from the moment the cancel is ingested until it lands
+   * (the chain then says so itself) or its deadline passes.
+   *
+   * ⚠ THE FILLER'S INTAKE RULE READS THIS. A filler that also relays must not fill
+   * an order for which this is true, even one it already holds — see
+   * `tasks/33-cancel-with-sig.md`, "Relayer ordering rule".
+   */
+  isNonceCancelPending(maker: Address | string, nonce: bigint): boolean {
+    const now = BigInt(this.now());
+    return (this.onchainCancels.get(maker.toLowerCase()) ?? []).some((c) => c.cancel.deadline > now && c.cancel.nonces.includes(nonce));
+  }
+
+  /**
+   * The signed on-chain cancels still worth relaying: verified here, deadline not
+   * passed, and not yet observed on-chain. Each is complete — SDK
+   * `encodeCancelOrdersWithSig(c.cancel, c.sig)` is the transaction.
+   */
+  relayableCancels(): SignedCancelOrders[] {
+    const now = BigInt(this.now());
+    return [...this.onchainCancels.values()].flat().filter((c) => c.cancel.deadline > now);
+  }
+
   /** Soft-cancel tombstones held (bounded by `maxTombstones`). */
   get tombstoneCount(): number {
     return this.tombstones.size;
@@ -373,6 +429,9 @@ export class Book {
       if (announce.order.expiry > t.until) t.until = announce.order.expiry;
       return { ok: false, reason: "order was soft-cancelled by its maker" };
     }
+    if (this.isNonceCancelPending(maker, announce.order.nonce)) {
+      return { ok: false, reason: "order's nonce is covered by a signed on-chain cancel from its maker" };
+    }
     if (!this.takesPredecessorSlot(maker, opts?.replaces)) {
       const policy = this.admission;
       if (policy.maxOrdersPerMaker > 0 && this.makerCount(maker) >= policy.maxOrdersPerMaker) {
@@ -504,6 +563,98 @@ export class Book {
     return evicted;
   }
 
+  private async ingestOnchainCancelBytes(bytes: Uint8Array): Promise<{ ok: boolean; reason?: string; evicted?: Hex[] }> {
+    let cancel: SignedCancelOrders;
+    try {
+      cancel = decodeCancelOrders(bytes);
+    } catch {
+      return { ok: false, reason: "undecodable CancelOrders" };
+    }
+    try {
+      return await this.ingestOnchainCancel(cancel);
+    } catch {
+      return { ok: false, reason: "cancel verification error (RPC?)" };
+    }
+  }
+
+  /**
+   * Verify a maker-signed ON-CHAIN cancel and act on it as a book: evict that
+   * maker's orders on the named nonces now, and hold the message so it can be
+   * relayed and so those nonces stay off the book until it lands or lapses.
+   *
+   * One signature therefore does what a soft cancel plus a hard cancel did:
+   * instant eviction here, a binding cancel once any relayer submits it.
+   *
+   * WHAT IT MAY EVICT needs no second check, unlike {@link ingestCancel}: the
+   * message names nonces, and they are only ever matched against orders whose
+   * maker is the verified signer — the key the settler's own bitmap uses.
+   *
+   * Evicted orders also get the ordinary maker-bound tombstone for their whole
+   * life. The nonce block alone ends at the cancel's deadline, and an order
+   * outliving an UNRELAYED cancel would otherwise be re-listable against its
+   * maker's stated intent.
+   */
+  async ingestOnchainCancel(signed: SignedCancelOrders): Promise<{ ok: boolean; reason?: string; evicted: Hex[] }> {
+    const verifier = this.opts.onchainCancelVerifier;
+    if (!verifier) return { ok: false, reason: "signed on-chain cancels are not enabled on this book", evicted: [] };
+    const verdict = await verifier.verify(signed);
+    if (!verdict.ok) return { ok: false, reason: verdict.reason, evicted: [] };
+    return { ok: true, evicted: this.applyVerifiedOnchainCancel(signed, verdict) };
+  }
+
+  /**
+   * The synchronous half of {@link ingestOnchainCancel}, for a caller that already
+   * holds the {@link OnchainCancelVerifier} verdict. Pass only a verdict the
+   * verifier returned for THIS message; one for another maker applies nothing.
+   */
+  applyVerifiedOnchainCancel(signed: SignedCancelOrders, verdict: CancelVerdict): Hex[] {
+    if (!verdict.ok || verdict.maker?.toLowerCase() !== signed.cancel.maker.toLowerCase()) return [];
+    const maker = signed.cancel.maker.toLowerCase();
+    const nonces = new Set(signed.cancel.nonces);
+    const evicted: Hex[] = [];
+    for (const entry of [...this.entries.values()]) {
+      const o = entry.announce.order;
+      if (o.maker.toLowerCase() !== maker || !nonces.has(o.nonce)) continue;
+      this.tombstone(entry.orderHash, maker, o.expiry, false);
+      this.evict(entry.orderHash);
+      evicted.push(entry.orderHash);
+    }
+    const held = this.onchainCancels.get(maker) ?? [];
+    // A re-sent copy is the same cancel; keep one.
+    const same = (c: SignedCancelOrders): boolean =>
+      c.cancel.deadline === signed.cancel.deadline &&
+      c.cancel.nonces.length === signed.cancel.nonces.length &&
+      c.cancel.nonces.every((n, i) => n === signed.cancel.nonces[i]);
+    if (!held.some(same)) {
+      held.push(signed);
+      const cap = this.opts.maxOnchainCancelsPerMaker ?? 64;
+      while (held.length > cap) held.shift();
+      // Re-inserted, so the map stays ordered by each maker's most recent cancel.
+      this.onchainCancels.delete(maker);
+      this.onchainCancels.set(maker, held);
+      // Each maker's list is capped; the number of makers is not, and a signature
+      // is all one costs. Past the cap the longest-idle maker's cancels go first.
+      const maxMakers = this.opts.maxOnchainCancelMakers ?? 4_096;
+      for (const k of this.onchainCancels.keys()) {
+        if (this.onchainCancels.size <= maxMakers) break;
+        this.onchainCancels.delete(k);
+      }
+    }
+    return evicted;
+  }
+
+  /** Drop held signed cancels that lapsed, or — given `landed` — whose every nonce is now cancelled on-chain. */
+  private pruneOnchainCancels(landed?: { maker: string; isDead: (nonce: bigint) => boolean }): void {
+    const now = BigInt(this.now());
+    for (const [maker, held] of this.onchainCancels) {
+      const keep = held.filter(
+        (c) => c.cancel.deadline > now && !(landed && landed.maker.toLowerCase() === maker && c.cancel.nonces.every(landed.isDead)),
+      );
+      if (keep.length === 0) this.onchainCancels.delete(maker);
+      else if (keep.length !== held.length) this.onchainCancels.set(maker, keep);
+    }
+  }
+
   private tombstone(orderHash: Hex, maker: string, until: bigint, pending: boolean): void {
     const key = tombKey(orderHash, maker);
     const prior = this.tombstones.get(key);
@@ -550,6 +701,7 @@ export class Book {
   pruneTombstones(): void {
     const now = BigInt(this.now());
     for (const [k, t] of this.tombstones) if (t.until <= now) this.dropTombstone(k, t);
+    this.pruneOnchainCancels();
   }
 
   /**
@@ -712,16 +864,21 @@ export class Book {
         }
         break;
       }
+      // The three nonce cancellations also retire any held SIGNED cancel they fully
+      // cover: it has landed (or been overtaken), so there is nothing left to relay.
       case "cancelledNonces": {
         const nonces = new Set(e.nonces);
         evictMatching((entry) => sameMaker(entry, e.maker) && nonces.has(entry.announce.order.nonce));
+        this.pruneOnchainCancels({ maker: e.maker, isDead: (n) => nonces.has(n) });
         break;
       }
       case "rolledBack":
         evictMatching((entry) => sameMaker(entry, e.maker) && entry.announce.order.nonce < e.minValidNonce);
+        this.pruneOnchainCancels({ maker: e.maker, isDead: (n) => n < e.minValidNonce });
         break;
       case "wordInvalidated":
         evictMatching((entry) => sameMaker(entry, e.maker) && entry.announce.order.nonce >> 8n === e.wordIndex);
+        this.pruneOnchainCancels({ maker: e.maker, isDead: (n) => n >> 8n === e.wordIndex });
         break;
       case "groupClaimed":
         // The bracket's WINNER keeps its claim and stays fillable; every other

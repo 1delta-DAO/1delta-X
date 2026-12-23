@@ -254,7 +254,7 @@ contract FillOnceNonceTest is CoreSettlementBase {
         amts[0] = usdcIn;
 
         vm.prank(solver);
-        (, bool[] memory ok) = settlement.batchFill(orders, sigs, amts, true);
+        (, bool[] memory ok) = settlement.batchFill(orders, sigs, amts, true, new uint256[](orders.length), new bytes[](orders.length));
         assertTrue(ok[0], "fill-once settles inside a batch");
         assertTrue(settlement.isNonceCancelled(maker, 32), "nonce consumed");
     }
@@ -281,7 +281,7 @@ contract FillOnceNonceTest is CoreSettlementBase {
         (amts[0], amts[1]) = (usdcIn / 2, usdcIn);
 
         vm.prank(solver);
-        (, bool[] memory ok) = settlement.batchFill(orders, sigs, amts, false);
+        (, bool[] memory ok) = settlement.batchFill(orders, sigs, amts, false, new uint256[](orders.length), new bytes[](orders.length));
         assertFalse(ok[0], "the partial fill-once was skipped, not reverted");
         assertTrue(ok[1], "and its sibling still settled");
         assertFalse(settlement.isNonceCancelled(maker, 33), "the rolled-back attempt burned no nonce");
@@ -310,6 +310,6 @@ contract FillOnceNonceTest is CoreSettlementBase {
 
         vm.prank(solver);
         vm.expectRevert(abi.encodeWithSelector(Base.BatchFillIncomplete.selector, uint256(0)));
-        settlement.batchFill(orders, sigs, amts, true);
+        settlement.batchFill(orders, sigs, amts, true, new uint256[](orders.length), new bytes[](orders.length));
     }
 }

@@ -390,7 +390,7 @@ contract ProportionalLegTest is CoreSettlementBase {
         amts[0] = bal; // the resolved anchor — a batch has no clamp of its own
 
         vm.prank(solver);
-        (, bool[] memory ok) = settlement.batchFill(orders, sigs, amts, true);
+        (, bool[] memory ok) = settlement.batchFill(orders, sigs, amts, true, new uint256[](orders.length), new bytes[](orders.length));
         assertTrue(ok[0], "the sweep settled in a batch");
         assertEq(IERC20(USDC).balanceOf(maker), 0, "the whole balance moved");
         assertEq(IERC20(WETH).balanceOf(maker), WETH_OUT, "and was paid for in full");
@@ -420,7 +420,7 @@ contract ProportionalLegTest is CoreSettlementBase {
         deal(USDC, maker, quoted * 2);
 
         vm.prank(solver);
-        (, bool[] memory ok) = settlement.batchFill(orders, sigs, amts, false);
+        (, bool[] memory ok) = settlement.batchFill(orders, sigs, amts, false, new uint256[](orders.length), new bytes[](orders.length));
         assertFalse(ok[0], "a stale request is a partial, and a partial is refused");
         assertEq(IERC20(USDC).balanceOf(maker), quoted * 2, "nothing moved");
         assertEq(settlement.filled(_hashOrder(order)), 0, "and the order is untouched");
@@ -434,7 +434,7 @@ contract ProportionalLegTest is CoreSettlementBase {
         _approveSolverSide(WETH_OUT, WETH);
 
         vm.prank(solver);
-        (, bool[] memory ok2) = settlement.batchFill(again, sigs, amts2, true);
+        (, bool[] memory ok2) = settlement.batchFill(again, sigs, amts2, true, new uint256[](again.length), new bytes[](again.length));
         assertTrue(ok2[0], "re-sized to the live balance, it fills");
         assertEq(IERC20(USDC).balanceOf(maker), 0, "swept at the balance that actually existed");
     }
@@ -470,7 +470,7 @@ contract ProportionalLegTest is CoreSettlementBase {
         (amts[0], amts[1]) = (aliceBal, bobBal);
 
         vm.prank(solver);
-        (, bool[] memory ok) = settlement.batchFill(orders, sigs, amts, true);
+        (, bool[] memory ok) = settlement.batchFill(orders, sigs, amts, true, new uint256[](orders.length), new bytes[](orders.length));
         assertTrue(ok[0] && ok[1], "both sweeps settled");
         assertEq(IERC20(USDC).balanceOf(maker), 0, "alice swept her own balance");
         assertEq(IERC20(USDC).balanceOf(bob), 0, "bob swept his");

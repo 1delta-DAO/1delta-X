@@ -1965,3 +1965,34 @@ fixer owned**. Most of the 23 `fixed_partial` issues are partial for that reason
 the SECURITY.md M-8 claim that RIF-1 had just disproved. A remediation plan sliced
 by ownership needs a closing pass sliced by **claim**: every statement the audit
 falsified, wherever it is written down.
+
+### F33 — a second relayed permit: `cancelOrdersWithSig` (2026-12-03, design entry; IN AUDIT SCOPE)
+
+Not a finding. A new signature-authorized entry point on Settlement, recorded here
+because it is a member of the class that produced [F17](#f17--revoking-a-delegate-did-not-invalidate-an-outstanding-nomination-permit)
+and the F29/F31 nomination findings: **a maker-signed message that a third party
+chooses when to land.** It is listed explicitly for the external audit.
+
+`cancelOrdersWithSig(maker, nonces, deadline, sig)` is `cancelOrders` with the
+maker's EIP-712 signature (`CancelOrders(address maker,uint256[] nonces,uint256 deadline)`)
+in place of `msg.sender`, for makers with no gas. Spec:
+[soft-cancel.md](../soft-cancel.md#the-signed-on-chain-cancel).
+
+The class questions, answered at design time:
+
+| question (from F17 / F29 #7 / F31) | answer here | pinned by |
+|---|---|---|
+| Can the message reach state its signer does not own? | No. It writes `nonceBitmap[maker]` and is verified against `maker`. By nonce, not by hash, for exactly this reason: `filled[hash]` is global. | `CancelOrdersWithSig:test_attackerSignature_cannotTouchAnotherMakersNonces`, `test_wrongSigner_reverts`, the `doCancelWithSig` invariant action (forged half) |
+| Can a delegate sign it? | No. One gate, `Signatures._verifyPermit`, shared with `setOrderSignerWithSig`: the shared verifier against `maker`, never `_verifySignature`. | `test_delegate_cannotSignACancel` |
+| Does a stale, unrelayed copy become a weapon? | Bounded by `deadline` only, since the message is idempotent and has no nonce. A cancel that outlives its orders is a kill switch on the next order reusing the nonce. The SDK refuses to build one (`deadline ≤ latest targeted expiry`, default one hour); the contract cannot check it. **Residual: a maker signing with other tooling, or an allocator that reuses a nonce while its cancel is unrelayed.** | `test_staleCancel_cannotKillAReusedNonce`, SDK `cancelsig.test.ts` |
+| Can the relayer change what was signed? | No: the nonce set, its order and the deadline are all in the digest. | `test_tamperedPayload_reverts` |
+| Replay? | Harmless: it re-sets set bits. | `test_replay_isANoOp` |
+| Cross-deployment replay? | Domain-bound. | `test_otherDeployment_rejectsTheSignature` |
+| Relayer front-running | A relayer (or anyone) can fill before the cancel lands, at the maker's signed terms. Not preventable on-chain; the filler's intake rule covers the operator's own relayer. | documented |
+
+Size: +221 B for the function, paid for by deleting the 4-arg `batchFill` overload
+(−423 B, a breaking ABI change) and hand-rolling both permit struct hashes (−65 B).
+Settlement 24,571 → 24,329 (247 free). The by-hash alternative (binding
+`SoftCancel`) measured +146 B over this one. `SignerPermitExpired` became
+`PermitExpired`, shared by both permits. The fill path is untouched; fill gas moved
+only by dispatcher position (−1…+22 gas).

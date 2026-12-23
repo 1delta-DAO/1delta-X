@@ -1,4 +1,4 @@
-# Cancellation: five granularities, one of them free
+# Cancellation: six granularities, two of them free for the maker
 
 Cancelling is the operation a signed-order system is worst at and does most
 often. A market maker re-prices its book continuously; a user drags a limit
@@ -8,7 +8,7 @@ because the order is fillable by anyone, so the only place that fact can live
 where everyone will see it is on-chain.
 
 That answer is correct and also unaffordable at quoting frequency. So there are
-five primitives, four authoritative and one free, and the skill is picking the
+six primitives, five authoritative and one advisory, and the skill is picking the
 narrowest one that expresses the intent.
 
 | | scope | cost | binds a filler? |
@@ -17,12 +17,18 @@ narrowest one that expresses the intent.
 | `cancelOrders(nonces[])` | every order carrying those nonces | 1 tx, 1 SSTORE/nonce | ✓ |
 | `invalidateNonceWord(word)` | 256 nonces | 1 tx, 1 SSTORE | ✓ |
 | `rollbackNonces(minValid)` | every nonce below a watermark | 1 tx, 1 SSTORE | ✓ |
+| **signed `CancelOrders`** → `cancelOrdersWithSig` | every order carrying those nonces | **free for the maker** (a relayer pays ~50k gas) | ✓ once relayed |
 | **signed `SoftCancel`** | any set of hashes | **free** | ✗ **advisory** |
 
 The first four live in
 [`OrderState.sol`](../packages/core/src/settlement/OrderState.sol) and
 [`NonceManager.sol`](../packages/core/src/settlement/NonceManager.sol). The fifth
-is an off-chain message, specified here.
+is [the signed on-chain cancel](#the-signed-on-chain-cancel)
+([`Signatures.sol`](../packages/core/src/settlement/Signatures.sol)); the sixth is
+an off-chain message. Both are specified here.
+
+`cancelOrdersWithSig` ships with the audited Settlement. The Rootstock beta
+Settlement does not have it.
 
 ## By hash vs. by nonce
 
@@ -104,7 +110,7 @@ A soft cancel **does not stop a filler that already holds the signed order and
 chooses to submit it**, and no off-chain message can. It stops the order being
 *served*. That is enough for the hundreds of routine retractions and not enough
 for the one that matters — for which the on-chain cancels above are the answer,
-and the reason all five primitives exist rather than one.
+and the reason all six primitives exist rather than one.
 
 **Frontend guidance** (2026-09-30 G-TS_SIGN-4). A UI must require the maker's
 signature for a soft cancel and must never evict an order locally on an unsigned
@@ -117,6 +123,106 @@ import { softCancelOrders } from "@1delta-x/sdk";
 const { cancel, sig } = await softCancelOrders(wallet, maker, [h1, h2, h3], deployment);
 await client.cancelOrder({ cancel, sig });
 ```
+
+## The signed on-chain cancel
+
+A maker who entered gaslessly (ERC-2612 permit funding, relayed fills) holds no
+native token. Every binding cancel above checks `msg.sender`, so that maker could
+sign only the soft cancel, which is advisory. The one binding alternative that
+needs no contract support, a relayed `permit(Settlement, 0)`, is per token: it
+kills every other open order paying in that token, and no allowance arithmetic can
+isolate one order.
+
+```
+CancelOrders(address maker,uint256[] nonces,uint256 deadline)
+
+cancelOrdersWithSig(address maker, uint256[] nonces, uint256 deadline, bytes sig)
+```
+
+EIP-712 in the Settlement domain. It is `cancelOrders(nonces)` with the maker's
+signature in place of `msg.sender`: same bitmap write, same `OrdersCancelled`
+event, so indexers, the lens and the book's chain watcher need nothing new. Anyone
+may relay it.
+
+**Why by nonce and not by hash.** The nonce bitmap is keyed by maker, and the
+signature is verified against that maker, so a signature can only reach its
+signer's own orders. A by-hash variant writes the global `filled[hash]` slot;
+without the `Order` in calldata nothing ties a signed hash to its signer. The
+by-hash variant (making `SoftCancel` itself binding) also measured 146 B larger.
+The app gives every order its own nonce, TWAP slices included, so a nonce cancel is
+a per-order cancel in practice. A shared-nonce bracket is cancelled as a whole,
+exactly as with `cancelOrders`.
+
+**Maker only.** The settler verifies through the shared verifier (EOA, EIP-1271,
+EIP-7702), never the delegated branch. A nominated order-signing delegate can sign
+a soft cancel and cannot sign this. It is the same gate, `Signatures._verifyPermit`,
+that a relayed delegate nomination passes.
+
+**No nonce of its own, so the deadline carries the weight.** A replay re-sets bits
+that are already set. What bounds the message is `deadline`, and the rule is:
+
+> The deadline must not outlive the orders the cancel targets.
+
+Nonce allocators hand a nonce out again once its order has expired unfilled (the
+bit is still clear). An unrelayed cancel that outlived its orders would be a kill
+switch on the next order to use the nonce, held by whoever kept the message. The
+SDK's `buildCancelOrders` sets `deadline = min(latest targeted expiry, now + 1 h)`
+and throws on an explicit deadline past the latest expiry. The contract cannot
+enforce it: it never sees the orders. The allocator has the other half: a nonce is
+burned from the moment its cancel is signed, not from the moment it lands.
+
+**It binds once mined, not once signed.** A relayer holding the cancel can still
+fill the order first, as can anyone else, at the maker's own signed terms. A
+relayer that also fills must refuse to fill what it has been asked to cancel; that
+is an intake rule in the filler (`Book.isNonceCancelPending`), not a property of
+the message.
+
+### One signature, both effects
+
+A book treats a signed `CancelOrders` as an eviction instruction as well.
+[`OnchainCancelVerifier`](../packages/orderbook/src/cancels.ts) verifies it under
+the settler's maker-only rule; [`Book.ingestOnchainCancel`](../packages/orderbook/src/book.ts)
+then:
+
+- evicts that maker's orders on the named nonces immediately, and tombstones them
+  for their whole life (the soft-cancel effect);
+- refuses any order of that maker on those nonces until the cancel's deadline. The
+  order is still valid on-chain until the cancel is mined, so nothing else would
+  stop a re-announce;
+- holds the message in `relayableCancels()` until an `OrdersCancelled` (or a
+  rollback or word invalidation) covering it is seen, or its deadline passes.
+
+Signed cancels travel on their own topic (`cancels-onchain-…`) and stream kind
+(`ONCHAIN_CANCEL`). Everything needed to submit the transaction is in the message
+(`encodeCancelOrdersWithSig(cancel, sig)`), so any third party can relay it and the
+operator's relayer is never the only path.
+
+```ts
+import { cancelOrdersGasless, encodeCancelOrdersWithSig } from "@1delta-x/sdk";
+const { cancel, sig } = await cancelOrdersGasless(wallet, maker, [order], deployment);
+await client.cancelOrdersOnchain({ cancel, sig });           // books evict, relayers pick it up
+const tx = encodeCancelOrdersWithSig(cancel, sig);           // or relay it yourself
+```
+
+### One signer rule, written once
+
+Two rules decide who may sign a maker's message, and each is implemented once
+on-chain and once off-chain:
+
+| rule | on-chain | off-chain | used by |
+|---|---|---|---|
+| maker only (own key, else own EIP-1271) | `Signatures._verifyPermit` → `SignatureVerification.verify` | `SignerResolver.makerOnly` | `setOrderSignerWithSig`, `cancelOrdersWithSig` |
+| maker or nominated delegate | `Signatures._verifySignature` | `SignerResolver.makerOrDelegate` | order signatures, `SoftCancel` |
+
+Both relayed permits share one expiry error, `PermitExpired` (renamed from
+`SignerPermitExpired`), because they share the gate.
+
+Tests: [`CancelOrdersWithSig.t.sol`](../packages/core/test/swaps/CancelOrdersWithSig.t.sol),
+the `doCancelWithSig` action in the
+[invariant walk](../packages/core/test/invariants/StateHandler.sol),
+[`cancelsig.test.ts`](../packages/sdk/test/cancelsig.test.ts),
+[`onchainCancel.test.ts`](../packages/orderbook/test/onchainCancel.test.ts), and the
+`cancelSig` vector shared by `encodingGolden.test.ts` and `EncodingGolden.t.sol`.
 
 ## Cancel-and-replace
 
@@ -179,6 +285,10 @@ authorize an order and a retraction under a single opaque digest.
 [`orderbook.proto`](../packages/orderbook/src/proto/orderbook.proto). Order
 hashes are fixed 32 bytes on the wire — never minimized, unlike the `uint256`
 fields — because minimizing one would silently change which order a cancel names.
+
+`CancelOrders` (the signed on-chain cancel) is a fourth message; its nonces are
+minimal big-endian like every other `uint256`, and nonce 0 survives as an empty
+element of the repeated field.
 
 Server routes: `POST /cancels`, `POST /replaces`. The WebSocket stream gained a
 `REPLACE` kind so a thin client sees a re-price as one event rather than a remove

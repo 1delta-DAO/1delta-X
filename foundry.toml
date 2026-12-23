@@ -328,6 +328,23 @@ evm_version    = "cancun"
 # `_verifySignature(.., uint256 prevFilled)` (+23; the `FillCtx` form is −12), and a
 # raw-assembly carrier walk vs typed accessors (only −12 — the cost was the three
 # inlined call sites, not the decode).
+#
+# 2026-12-03 — `cancelOrdersWithSig` (tasks/33), clean via-IR builds, runs = 100.
+# The tree had drifted to 24,571 (5 free) by then:
+#
+#     variant                                                     Settlement   free
+#     main                                                           24,571       5
+#     + `cancelOrdersWithSig`, inline verify, own expiry error       24,841    −265
+#     + one `_verifyPermit` gate + one error for both permits        24,828    −252
+#     + both permit struct hashes hand-rolled (no `abi.encode`)      24,763    −187
+#     + unchecked nonce load, `revokeOrderApproval` storage ptr      24,752    −176
+#     + the 4-arg `batchFill` overload DELETED (breaking)            24,329     247   ← here
+#
+# MEASURED, NOT TAKEN: `runs = 1` (−19), one verify site instead of two in
+# `_verifySignature` (+16: solc already shares `verify`), no external
+# `isNonceCancelled` (−60), no 6-arg `fillWithCallback` (−272 — the next lever), and
+# the by-hash cancel that makes `SoftCancel` binding (+146 over the nonce form).
+# NOTE the cold code is nearly dry: everything not on a fill path gave 76 bytes.
 optimizer_runs = 100
 
 # ── Periphery, validators and shared libs, split out of core 2026-08-24 ──────

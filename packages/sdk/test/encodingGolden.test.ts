@@ -8,6 +8,7 @@ import {
   FLAG_TRY,
   ItemPolicy,
   QUOTE_TYPEHASH,
+  encodeCancelOrdersWithSig,
   encodeConditions,
   encodeProportional,
   encodeQuoteTakerData,
@@ -15,6 +16,7 @@ import {
   forLeg,
   forLegPreFund,
   forTotal,
+  hashCancelOrdersStruct,
   ocoGroupItem,
   ocoGroupValidator,
   packParams,
@@ -59,6 +61,13 @@ const LEAF_A = A("0x0000000000000000000000000000000000000e01");
 const LEAF_B = A("0x0000000000000000000000000000000000000e02");
 const LEAF_C = A("0x0000000000000000000000000000000000000e03");
 const FILLER = A("0x0000000000000000000000000000000000000b0b");
+
+/// Maker = anvil/hardhat test account #1 (key 0x59c6…690d), so the Solidity side can sign for it.
+const CANCEL = {
+  maker: A("0x70997970c51812dc3a010c7d01b50e0d17dc79c8"),
+  nonces: [7n, (1n << 200n) | 300n],
+  deadline: 1_900_000_000n,
+} as const;
 
 const hex = (v: bigint): Hex => `0x${v.toString(16).padStart(64, "0")}`;
 
@@ -143,6 +152,18 @@ function build() {
       feed: FILLER,
       num: tickFloorRatio({ dIn: 18, dOut: 6, dFeed: 8, tolBps: 200 }).num.toString(),
       den: tickFloorRatio({ dIn: 18, dOut: 6, dFeed: 8, tolBps: 200 }).den.toString(),
+    },
+    /// Signed on-chain cancel — `Settlement.cancelOrdersWithSig` (tasks/33). The
+    /// Solidity side signs `structHash` under ITS domain with the well-known anvil
+    /// key #1 behind `maker` and replays `calldata`'s arguments: a struct-hash or
+    /// argument-order drift between this SDK and `Signatures.sol` fails there.
+    cancelSig: {
+      maker: CANCEL.maker,
+      structHash: hashCancelOrdersStruct(CANCEL),
+      calldata: encodeCancelOrdersWithSig(CANCEL, "0x"),
+      nonceA: CANCEL.nonces[0].toString(),
+      nonceB: CANCEL.nonces[1].toString(),
+      deadline: CANCEL.deadline.toString(),
     },
     /// Sanity anchor so a wholesale token-address change shows up in the diff.
     tokens: { WETH, USDC },

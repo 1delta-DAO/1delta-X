@@ -69,7 +69,7 @@ contract PlanCallReenterer {
     }
 
     function reenter() external {
-        SETTLEMENT.batchFill(new Order[](0), new bytes[](0), new uint256[](0), false);
+        SETTLEMENT.batchFill(new Order[](0), new bytes[](0), new uint256[](0), false, new uint256[](0), new bytes[](0));
     }
 }
 
