@@ -311,6 +311,22 @@ and expiries. Full design: [docs/delegated-signers.md](docs/delegated-signers.md
    `MinBalanceInvariant` is an ABSOLUTE floor: it does not prove that stranded TAKE
    proceeds reached the maker (see the TAKE-proceeds caveat below).
 
+   **"No output leg" means "no RECEIPT leg"** (2026-12 external report). The rule
+   was first keyed on `legsOut` being empty, so a leg that pays the maker nothing
+   lifted it: a ZERO-AMOUNT leg, or a non-zero leg addressed only to a third party
+   (a 1-wei relayer fee). A receipt leg has a non-zero `start` and is addressed to
+   the maker, to the account the invariant watches, or to the module of one of the
+   order's own position items (`ReceiptLegs`). Who enforces what:
+   - the shipped invariants (`InvariantReceiptGuard`) require a receipt leg or the
+     named filler, on-chain;
+   - `SettlementLens.validateOrder` and SDK `packOrder` refuse an order with no
+     delivering leg, and the pure purchase shape whose only leg pays a third party;
+   - Settlement itself can only see whether a leg DELIVERS (non-zero), not whom it
+     pays — a pre-funded MAKE leg is addressed to its module — so a THIRD-PARTY
+     invariant on an order whose only leg is a fee stays open-fillable: such an
+     order must name its filler. The amount-aware core rule is in the tree for the
+     next Settlement build; a Settlement deployed before it still counts legs.
+
 ---
 
 ## Caveats integrators must know

@@ -10,6 +10,7 @@ import {ITakeFloor} from "@lib/interfaces/ITakeFloor.sol";
 import {Order, ItemOp, ItemPolicy, OrderSide, FillCtx} from "@core/settlement/Structs.sol";
 import {OrderHash} from "@core/settlement/OrderHash.sol";
 import {PackedArrays} from "@core/settlement/PackedArrays.sol";
+import {ReceiptLegs} from "@core/settlement/ReceiptLegs.sol";
 import {DutchAuction} from "@core/settlement/DutchAuction.sol";
 import {Pricing} from "@core/settlement/Pricing.sol";
 import {OrderGates} from "@core/settlement/OrderGates.sol";
@@ -166,10 +167,32 @@ contract SettlementLensChecks {
         // whenever an invariant is present, position items or not ({Base._runInvariants},
         // VAL-1) — so that case is flagged whatever the items are. A `SETTLE` hand-over
         // beside an output leg stays advisory here and is lifted by a position item.
-        if (invariants && (nOut == 0 || (settles != 0 && !positionItem)) && !_exclusiveForLife(order)) {
-            return (false, "invariant-only consideration needs a single hard exclusiveFiller for the order's life");
+        //
+        // "No output leg" is read amount- and recipient-aware (2026-12 report):
+        // counting legs let a zero-amount leg, or a non-zero leg paying only a third
+        // party (a fee), lift the rule while the maker received nothing.
+        //   • no DELIVERING leg at all — the core rule, whatever the items are;
+        //   • no RECEIPT leg ({ReceiptLegs}) and no position item — the pure purchase
+        //     shape with only a fee leg. The core cannot tell a fee from any other
+        //     third-party recipient, so it fills this; it is flagged here.
+        // A third-party leg beside a position item is ambiguous and left to the
+        // invariant (the shipped ones refuse an open filler — {InvariantReceiptGuard}).
+        if (invariants && !_exclusiveForLife(order)) {
+            bool receiptless = !_delivers(order, nOut) || (!positionItem && !ReceiptLegs.has(order, address(0)));
+            if (receiptless || (settles != 0 && !positionItem)) {
+                return (false, "invariant-only consideration needs a single hard exclusiveFiller for the order's life");
+            }
         }
         return (true, "");
+    }
+
+    /// @dev Whether any output leg has a non-zero `start` — i.e. delivers at all.
+    function _delivers(Order calldata order, uint256 nOut) private pure returns (bool) {
+        for (uint256 j; j < nOut; ++j) {
+            (, uint256 start,,) = PackedArrays.legOut(order.legsOut, j);
+            if (start != 0) return true;
+        }
+        return false;
     }
 
     /// @dev One named filler (not `0`, not the {OrderGates.FILLER_SET} sentinel), a

@@ -86,3 +86,39 @@ contract Audit20260930InvariantReceiptLensTest is MockSettlementBase {
         assertEq(delta, PAY);
     }
 }
+
+/// @title 2026-12 report — the lens reads "no RECEIPT leg", not "no leg"
+/// @notice A zero-amount leg, or a non-zero leg paying only a third party (a fee),
+///         is not the maker's receipt ({ReceiptLegs}); the shape check flags both.
+contract ReceiptLegLensTest is MockSettlementBase {
+    uint256 constant PAY = 1_000e18;
+    string constant WHY = "invariant-only consideration needs a single hard exclusiveFiller for the order's life";
+
+    function _order(uint256 nonce, bytes memory legsOut) internal returns (Order memory o) {
+        o = _blank(nonce);
+        o.legsIn = _legsIn1(address(tA), PAY);
+        Validator[] memory vs = new Validator[](1);
+        vs[0] = Validator({target: address(new AlwaysTrueInvariant20260930()), data: ""});
+        o.invariants = PackedEncode.validators(vs);
+        o.legsOut = legsOut;
+    }
+
+    function test_lens_feeOnlyLeg_flagged() public {
+        (bool ok, string memory why) =
+            lens.validateOrder(_order(1, PackedEncode.oneLegOut(address(tB), 1, 0, address(0xFEE))));
+        assertFalse(ok, "fee-only leg is not a receipt");
+        assertEq(why, WHY);
+    }
+
+    function test_lens_zeroAmountLeg_flagged() public {
+        (bool ok, string memory why) =
+            lens.validateOrder(_order(2, PackedEncode.oneLegOut(address(tB), 0, 0, address(0))));
+        assertFalse(ok, "zero-amount leg is not a receipt");
+        assertEq(why, WHY);
+    }
+
+    function test_lens_makerLeg_notFlagged() public {
+        (bool ok,) = lens.validateOrder(_order(3, PackedEncode.oneLegOut(address(tB), 1e18, 0, address(0))));
+        assertTrue(ok, "a non-zero maker leg is the receipt");
+    }
+}

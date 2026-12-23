@@ -27,7 +27,7 @@ interface IERC1155BalanceOf {
 ///         `ownerOf == maker` is equally true when the maker got the NFT some other
 ///         way — a second bid, a marketplace offer the filler accepts inside its
 ///         callback, a purchase at the ask. So when this is the order's ONLY
-///         receipt (`legsOut` empty) the fill must come from the order's named
+///         receipt (no receipt leg — {ReceiptLegs}) the fill must come from the order's named
 ///         `exclusiveFiller` ({InvariantReceiptGuard}; reverts
 ///         {InvariantReceiptGuard.ReceiptNeedsNamedFiller} otherwise), and a maker
 ///         with alternative offers for the same asset should share one fill-once
@@ -47,8 +47,8 @@ contract Erc721OwnerInvariant is IOrderValidator {
         override
         returns (bool)
     {
-        InvariantReceiptGuard.enforce(order, filler);
         (address collection, uint256 tokenId, address expectedOwner) = abi.decode(data, (address, uint256, address));
+        InvariantReceiptGuard.enforce(order, filler, expectedOwner);
         return IERC721OwnerOf(collection).ownerOf(tokenId) == expectedOwner;
     }
 }
@@ -64,7 +64,7 @@ contract Erc721OwnerInvariant is IOrderValidator {
 ///         if the account transacts the id meanwhile, re-sign (same caveat as
 ///         {MinBalanceInvariant}). `takerData` is ignored.
 ///
-///         ⚠ An END STATE, not a delivery: as the sole receipt (`legsOut` empty) the
+///         ⚠ An END STATE, not a delivery: as the sole receipt (no receipt leg) the
 ///         fill must come from the named `exclusiveFiller` — see
 ///         {Erc721OwnerInvariant} and {InvariantReceiptGuard} (audit 2026-09-30 VAL-1).
 contract Erc1155BalanceInvariant is IOrderValidator {
@@ -74,9 +74,9 @@ contract Erc1155BalanceInvariant is IOrderValidator {
         override
         returns (bool)
     {
-        InvariantReceiptGuard.enforce(order, filler);
         (address token, address account, uint256 id, uint256 minBalance) =
             abi.decode(data, (address, address, uint256, uint256));
+        InvariantReceiptGuard.enforce(order, filler, account);
         return IERC1155BalanceOf(token).balanceOf(account, id) >= minBalance;
     }
 }

@@ -331,11 +331,30 @@ export function unpackOrder(w: WireOrder): Order {
  * when a single named HARD `exclusiveFiller` (not 0, not the FILLER_SET
  * sentinel, no soft override) holds a window covering the order's whole life;
  * the shipped invariants enforce this on-chain too (`InvariantReceiptGuard`).
+ * "No output leg" is read as "no RECEIPT leg" — see {@link hasReceiptLeg}.
  * Applies to `fillTotal` orders as well. With NO output leg the settler enforces
  * the named-filler rule itself for ANY invariant (`Base._runInvariants`), so a
  * position item (MAKE/TAKE/TAKE_FOR) does not lift it there; beside an output
  * leg a position item still lifts the advisory SETTLE-hand-over case.
  */
+/**
+ * Whether `order` signs an output leg that is the maker's receipt: a non-zero
+ * `start`, addressed to the maker (recipient zero or the maker) or to the module
+ * of one of the order's own position items (a pre-funded MAKE leg is delivered to
+ * its module). Mirror of `ReceiptLegs.has(order, address(0))`.
+ */
+export function hasReceiptLeg(order: Order): boolean {
+  const maker = order.maker.toLowerCase();
+  const modules = new Set(
+    (order.items ?? []).filter((it) => it.op !== ItemOp.SETTLE).map((it) => it.module.toLowerCase()),
+  );
+  return order.legsOut.some((leg) => {
+    if (leg.start === 0n) return false;
+    const to = (leg.recipient ?? zeroAddress).toLowerCase();
+    return to === zeroAddress || to === maker || modules.has(to);
+  });
+}
+
 export function assertInvariantConsideration(order: Order): void {
   if ((order.invariants ?? []).length === 0) return;
   const items = order.items ?? [];
@@ -343,7 +362,21 @@ export function assertInvariantConsideration(order: Order): void {
   const positionItem = items.length !== settles;
   // With no output leg the CORE refuses every filler but the named one whenever an
   // invariant is present (`Base._runInvariants`, VAL-1), position items or not.
-  if (order.legsOut.length !== 0 && (settles === 0 || positionItem)) return;
+  //
+  // "No output leg" is read amount- and recipient-aware (2026-12 report): counting
+  // legs let a zero-amount leg, or a non-zero leg paying only a third party (a
+  // relayer / sourcing fee), lift the rule while the maker received nothing.
+  //   • no DELIVERING leg at all (every `start` zero) — the core rule, whatever
+  //     the items are;
+  //   • no RECEIPT leg (`hasReceiptLeg`) and no position item — the pure purchase
+  //     shape with only a fee leg. The core cannot tell a fee from any other
+  //     third-party recipient, so this shape is refused HERE or nowhere.
+  // With a position item and a third-party leg the shape is ambiguous (the order
+  // may be a position management order paying a fee) and is left to the invariant:
+  // the SHIPPED ones still refuse an open filler on-chain (`InvariantReceiptGuard`).
+  const delivering = order.legsOut.some((leg) => leg.start !== 0n);
+  const receiptless = !delivering || (!positionItem && !hasReceiptLeg(order));
+  if (!receiptless && (settles === 0 || positionItem)) return;
   const ex = order.exclusiveFiller.toLowerCase();
   const blockClock = ((order.timing >> BLOCK_CLOCK_BIT) & 1n) === 1n;
   const end = BigInt(unpackTiming(order.timing).exclusivityEndTime);

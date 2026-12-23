@@ -53,6 +53,7 @@ import {
   NATIVE_SETTLER_ABI,
   unpackTiming,
   type Order,
+  hasReceiptLeg,
 } from "../src";
 import { CANONICAL_ORDER } from "./canonicalOrder";
 
@@ -257,6 +258,48 @@ describe("VAL-1.v2 — packOrder mirrors the lens consideration rule", () => {
           { op: ItemOp.SETTLE, module: T1, amount: 1n, recipient: zeroAddress, data: "0x" },
           { op: ItemOp.MAKE, module: T1, amount: 1n, recipient: zeroAddress, data: "0x" },
         ],
+      }),
+    ).not.toThrow();
+  });
+
+  // 2026-12 report: "no output leg" is "no RECEIPT leg". A zero-amount leg, or a
+  // non-zero leg paying only a third party (a fee), lifted the rule while the maker
+  // still received nothing.
+  it("test_receiptLeg_zeroAndFeeOnlyLegsDoNotLiftTheRule", () => {
+    const fee = A("0x0000000000000000000000000000000000000fee");
+    const base = plain({ invariants: inv });
+    const leg = base.legsOut[0];
+    expect(() => packOrder({ ...base, legsOut: [{ ...leg, start: 1n, end: 0n, recipient: fee }] })).toThrow(
+      /invariant-only consideration/,
+    );
+    expect(() => packOrder({ ...base, legsOut: [{ ...leg, start: 0n, end: 0n }] })).toThrow(
+      /invariant-only consideration/,
+    );
+    // A non-zero leg to the maker (recipient zero, or the maker) is the receipt …
+    expect(() => packOrder(base)).not.toThrow();
+    expect(() => packOrder({ ...base, legsOut: [{ ...leg, recipient: base.maker }] })).not.toThrow();
+    // … and so is a leg delivered to the module of the order's own position item.
+    const module = { ...leg, recipient: T1 };
+    const make = [{ op: ItemOp.MAKE, module: T1, amount: 1n, recipient: zeroAddress, data: "0x" as Hex }];
+    expect(() => packOrder({ ...base, legsOut: [module] })).toThrow(/invariant-only consideration/);
+    expect(() => packOrder({ ...base, legsOut: [module], items: make })).not.toThrow();
+    expect(hasReceiptLeg({ ...base, legsOut: [module], items: make })).toBe(true);
+    // A position item does not rescue an order with no DELIVERING leg (the core rule) …
+    expect(() => packOrder({ ...base, legsOut: [{ ...leg, start: 0n, end: 0n }], items: make })).toThrow(
+      /invariant-only consideration/,
+    );
+    // … while a third-party leg beside one is ambiguous and left to the invariant.
+    const feeWithItem = { ...base, legsOut: [{ ...leg, start: 1n, end: 0n, recipient: fee }], items: make };
+    expect(hasReceiptLeg(feeWithItem)).toBe(false);
+    expect(() => packOrder(feeWithItem)).not.toThrow();
+    // The named lifelong filler is still admitted on the fee-only shape.
+    const ex = A("0x000000000000000000000000000000000000beef");
+    expect(() =>
+      packOrder({
+        ...base,
+        legsOut: [{ ...leg, start: 1n, end: 0n, recipient: fee }],
+        exclusiveFiller: ex,
+        timing: packTiming(0, 0, Number(base.expiry)),
       }),
     ).not.toThrow();
   });

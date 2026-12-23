@@ -21,6 +21,10 @@ describe("unpackOrder (inverse of packOrder)", () => {
       baselinePriorityFeeWei: 123n,
       curve: [],
       items: [],
+      // With no items the canonical order's only leg pays a third party, and it
+      // carries an invariant: the fee-only receipt shape packOrder refuses for an
+      // open filler (2026-12). Address the leg to the maker instead.
+      legsOut: [{ ...CANONICAL_ORDER.legsOut[0]!, recipient: CANONICAL_ORDER.maker }],
     };
     const back = unpackOrder(packOrder(o));
     expect(back).toEqual(o);
