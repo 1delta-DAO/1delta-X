@@ -4,7 +4,7 @@
  * Worker (packages/filler-worker) both run it.
  */
 export { connect, balanceOf, walletMix, type Chain, type ConnectOptions } from "./chain";
-export { loadConfig, parseFixed, ROOTSTOCK, type Config } from "./config";
+export { loadConfig, parseFixed, ROOTSTOCK, spendsWalletUsdt0, type Config } from "./config";
 export { dispatch, type Strategy } from "./dispatch";
 export { Engine, roundRobin, type EngineEvent, type EngineOptions, type Log, type TickLimits, type TickOptions, type TickReport } from "./engine";
 export type { FillOutcome } from "./filler";

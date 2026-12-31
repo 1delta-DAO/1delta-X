@@ -220,7 +220,7 @@ export interface Breakdown {
  * USD, the smaller side 0). `group` maps a symbol to the one it nets as ({@link groupSymbol}:
  * an RBTC leg nets against a WRBTC one).
  */
-export function nettedUsd(fills: readonly DashFill[], group: (symbol: string) => string = (s) => s): Map<string, number> {
+export function nettedUsd(fills: readonly DashFill[], group: (symbol: string) => string): Map<string, number> {
   const groups = new Map<
     string,
     { a: DashFill[]; b: DashFill[]; ua: number; ub: number }

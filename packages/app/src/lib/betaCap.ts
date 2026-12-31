@@ -1,3 +1,5 @@
+import { BETA_CAP_USD, CAP_SLACK, orderUsd, type CapContext } from "@1delta-x/sdk";
+
 import { t } from "../i18n";
 import type { RestingOrder } from "./types";
 
@@ -12,10 +14,10 @@ import type { RestingOrder } from "./types";
  *    {@link BETA_TOTAL_FILL_CAP_USD}): it stops quoting and filling once reached.
  *
  * The per-order and per-wallet caps are enforced here (the UI) AND by the orderbook on every
- * POST /orders (packages/orderbook-worker/src/betaCap.ts, same rule), so an order posted
- * straight to the book cannot skip them.
+ * POST /orders (packages/orderbook-worker/src/betaCap.ts), so an order posted straight to
+ * the book cannot skip them. Both value an order with the SDK's `orderUsd` (stables at $1,
+ * a rising input at its ceiling): a ticket this lets through is one the book takes.
  */
-export const BETA_CAP_USD: Record<number, number> = { 30: 1_000 };
 export const BETA_TOTAL_FILL_CAP_USD: Record<number, number> = { 30: 25_000 };
 
 export function betaCapFor(chainId: number): number | undefined {
@@ -24,20 +26,27 @@ export function betaCapFor(chainId: number): number | undefined {
 
 const same = (a: string | undefined, b: string) => !!a && a.toLowerCase() === b.toLowerCase();
 
-/** USD the wallet's open orders can still fill (soft-cancelled ones too: fillable until expiry). Unpriced rests are skipped. */
+/**
+ * USD the wallet's open orders can still fill (soft-cancelled ones too: fillable until
+ * expiry). Unpriced rests are skipped. A TWAP counts whole: `signed` is one slice of it.
+ */
 export function openUsd(a: {
   account: string;
   chainId: number;
   orders: readonly RestingOrder[];
-  baseUsd: (marketId: string) => number | undefined;
+  /** The API prices and the deployment's NativeBalance view. */
+  prices: CapContext["prices"];
+  nativeBalance?: string;
   chainOf: (marketId: string) => number;
 }): number {
+  const ctx: CapContext = { chainId: a.chainId, prices: a.prices, ...(a.nativeBalance ? { nativeBalance: a.nativeBalance } : {}) };
   let usd = 0;
   for (const o of a.orders) {
-    if (!o.mine || !same(o.signed?.order.maker, a.account) || a.chainOf(o.marketId) !== a.chainId) continue;
+    if (!o.mine || !o.signed || !same(o.signed.order.maker, a.account) || a.chainOf(o.marketId) !== a.chainId) continue;
     const rest = o.size - o.filled;
-    const px = a.baseUsd(o.marketId);
-    if (rest > 0 && px !== undefined) usd += rest * px;
+    if (!(rest > 0)) continue;
+    const whole = orderUsd(o.signed.order, ctx);
+    if (whole !== undefined) usd += whole * (o.slices?.total ?? 1) * (rest / o.size);
   }
   return usd;
 }
@@ -54,11 +63,9 @@ export interface CapVerdict {
 /** The verdict for a ticket worth `ticketUsd`, with the wallet's open orders worth `open`. */
 export function capCheck(capUsd: number, ticketUsd: number | undefined, open = 0): CapVerdict {
   const leftUsd = Math.max(0, capUsd - open);
-  // 0.5 % slack: prices move between the form and the check, a ticket AT the cap must pass.
-  const slack = 1.005;
   if (ticketUsd === undefined) return { capUsd, leftUsd, over: false };
-  if (ticketUsd > capUsd * slack) return { capUsd, leftUsd, over: true, kind: "order" };
-  if (ticketUsd > leftUsd * slack) return { capUsd, leftUsd, over: true, kind: "wallet" };
+  if (ticketUsd > capUsd * CAP_SLACK) return { capUsd, leftUsd, over: true, kind: "order" };
+  if (ticketUsd > leftUsd * CAP_SLACK) return { capUsd, leftUsd, over: true, kind: "wallet" };
   return { capUsd, leftUsd, over: false };
 }
 

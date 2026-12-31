@@ -4,7 +4,7 @@
  * in the dispatch order, priced no worse for the maker than the best other route, the gap
  * paid from REDEMPTION_SUBSIDY_USD; every fallback says why it is not redemption-backed.
  */
-import { OrderSide, packOrder, type Order } from "@1delta-x/sdk";
+import { OrderSide, packOrder, packTiming, type Order } from "@1delta-x/sdk";
 import { decodeFunctionData, encodeAbiParameters, erc20Abi, encodeEventTopics, encodeFunctionResult, getAddress, keccak256, parseTransaction, zeroAddress, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { describe, expect, it } from "vitest";
@@ -567,6 +567,35 @@ describe("v2 (REDEEM_SOLVER_VERSION=2, task 34): one fill entry, payouts from th
     pub.call = call;
     expect(await rd.consider(e as never)).toMatchObject({ status: "pending" });
     expect(w.sent).toHaveLength(1);
+  });
+
+  it("a bare revert (the node drops the data) before the order's own start is the same skip; after it, a backoff", async () => {
+    const start = 1_800_000_000;
+    const run = async (timestamp: bigint) => {
+      const { chain } = fakeChain({ ...world, preview: { received: 100_000_000n, paid: 2_000n * E18 }, quoteIn: 100_400_000_000_000_000_000n });
+      const pub = (chain as unknown as { pub: Record<string, unknown> }).pub;
+      pub.call = async () => {
+        throw new Error("RPC Request failed.");
+      };
+      pub.getBlock = async () => ({ number: 9n, timestamp });
+      const { rd, guard } = strategy(chain, {}, 0n, v2);
+      const o = rifOrder(USD0, 100_000_000n, 2_000n * E18);
+      const e = entry({ ...o, timing: packTiming(start, 60, 0), legsOut: [{ ...o.legsOut[0]!, end: 1_900n * E18 }] } as Order);
+      return { r: await rd.consider(e as never), blocked: guard.admit(e.orderHash, "redeem", Date.now()) };
+    };
+    const early = await run(BigInt(start) - 12n);
+    expect(early.r).toMatchObject({ status: "skipped", reason: expect.stringMatching(/auction not started.*12s before its start/) });
+    expect(early.blocked).toBeUndefined();
+    const late = await run(BigInt(start) + 12n);
+    expect(late.r).toMatchObject({ status: "failed" });
+    expect(late.blocked).toBeDefined();
+  });
+
+  it("low USD₮0 on v2: what it can draw is below the smallest fill, not below the per-fill cap", async () => {
+    const low = async (funderUsdt0: bigint, funderAllowance = world.funderAllowance) => (await strategy(fakeChain({ ...world, funderUsdt0, funderAllowance }).chain, {}, 0n, v2).rd.readFloats()).lowUsdt0;
+    expect(await low(900_000_000n)).toBe(false); // under the $1,000 cap: normal for v2
+    expect(await low(4_999_999n)).toBe(true);
+    expect(await low(900_000_000n, 0n)).toBe(true); // the approval is gone
   });
 
   it("carriesPermit: v2 claims a gasless order of its pairs, so spot does not relay it", () => {

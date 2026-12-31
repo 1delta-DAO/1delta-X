@@ -236,7 +236,7 @@ that leaves the worker has the RPC URLs (`RPC_URL_SECRET` and `RPC_URL`) redacte
 | Alert | Trigger (var) |
 |---|---|
 | low RBTC | balance < `ALERT_MIN_RBTC` (checked every `BALANCE_CHECK_SECONDS`) |
-| low inventory | USDT0 < `ALERT_MIN_USDT0` (buy side on), USDRIF < `ALERT_MIN_USDRIF` (sell side on, 0 = off) |
+| low inventory | USDT0 < `ALERT_MIN_USDT0` (while any enabled strategy pays from the wallet's USDT0: USDRIF / RIF buys, spot, the rail refill, redeem solver v2), USDRIF < `ALERT_MIN_USDRIF` (sell side on, 0 = off) |
 | reverts | ≥ `ALERT_REVERTS_PER_HOUR` reverted txs in the last hour |
 | gas budget exhausted | a send refused for the hourly gas budget |
 | tx pending too long | outstanding > `ALERT_PENDING_TX_SECONDS` (600) |

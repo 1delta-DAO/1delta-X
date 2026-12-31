@@ -1,10 +1,10 @@
 import { runDurableObjectAlarm } from "cloudflare:test";
 import { OrderStatus } from "@1delta-x/orderbook/pure";
-import { encodeProportional, OrderSide, type Order } from "@1delta-x/sdk";
+import { encodeProportional, needsPrices, OrderSide, orderUsd, restShare, type CapContext, type Order } from "@1delta-x/sdk";
 import { zeroAddress, type Address } from "viem";
 import { beforeEach, describe, expect, it } from "vitest";
 
-import { BETA_CAP_USD_DEFAULT, checkBetaCap, needsPrices, orderUsd, PRICE_STALE_MS, PRICE_TTL_MS, PriceCache, restShare, type CapContext } from "../src/betaCap";
+import { checkBetaCap, PRICE_STALE_MS, PRICE_TTL_MS, PriceCache } from "../src/betaCap";
 import { loadConfig, type Env } from "../src/config";
 import { alice, bob, call, cancelBody, fillLog, freshBook, orderFor, resetWorld, signed, testEnv, USDRIF, USDT0, world } from "./helpers";
 
@@ -100,7 +100,6 @@ describe("PriceCache", () => {
 
 describe("config", () => {
   it("BETA_CAP_USD: code default $1,000 on Rootstock (no wrangler var), 0 elsewhere; settable; 0 = off", () => {
-    expect(BETA_CAP_USD_DEFAULT[30]).toBe(1_000);
     expect(loadConfig(testEnv).betaCapUsd).toBe(1_000);
     expect(loadConfig({ ...testEnv, CHAIN_ID: "31" } as Env).betaCapUsd).toBe(0);
     expect(loadConfig({ ...testEnv, BETA_CAP_USD: "250" } as Env).betaCapUsd).toBe(250);

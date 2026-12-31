@@ -320,6 +320,20 @@ describe("alerts", () => {
     expect(JSON.stringify(world.alerts)).not.toContain("rpc.invalid");
   });
 
+  it("low USDT0 alerts on the production strategies (USDRIF buys off, spot on), not on a route-only filler", async () => {
+    const low = () => world.alerts.filter((a) => String(a.body.text).includes("low USDT0 inventory"));
+    world.tokenBalance = 25_000_000n; // $25 < ALERT_MIN_USDT0 50
+    await tick(freshFiller()); // the suite's INVENTORY_ENABLED = "0"
+    expect(low()).toHaveLength(0);
+    const stub = freshFiller();
+    await runInDurableObject(stub, (instance) => {
+      const i = instance as unknown as { env: Record<string, unknown> };
+      i.env = { ...i.env, INVENTORY_ENABLED: "1" };
+    });
+    await tick(stub);
+    expect(low()).toHaveLength(1);
+  });
+
   it("Slack and Telegram bodies", () => {
     expect(alertBody({ format: "slack", name: "f" }, "hi")).toEqual({ text: "[f] hi" });
     expect(alertBody({ format: "telegram", telegramChatId: "-100", name: "f" }, "hi")).toEqual({ chat_id: "-100", text: "[f] hi", disable_web_page_preview: true });

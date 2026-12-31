@@ -1114,6 +1114,12 @@ function loadGas(env: Env): GasPolicy {
   };
 }
 
+/** Whether an enabled strategy pays out of the WALLET's USD₮0 (so running low on it is worth an alert). */
+export function spendsWalletUsdt0(cfg: Pick<Config, "strategies" | "policy" | "redeem">): boolean {
+  const p = cfg.policy;
+  return cfg.redeem?.v2 === true || (cfg.strategies.inventory && (p.buyUsdrif || p.buyRif || p.railAutoRefill || p.spot.reserves.length > 0));
+}
+
 /**
  * The route config for a LEGACY solver instance (`AGGREGATOR_SOLVER_LEGACY`): the primary's,
  * pointed at `legacy` and restricted to orders that name it. Retain mode follows the solver

@@ -31,3 +31,4 @@ export * from "./json";
 export * from "./aggregator";
 export * from "./erc2612";
 export * from "./participation";
+export * from "./betaCap";

@@ -22,7 +22,7 @@ import type { BookEntry } from "./intake";
 import { broadcast, Guard } from "./guard";
 import { fillOnceBlocker, type Budget, type Verdict } from "./policy";
 import type { PricedCandidate, QuoteBook } from "./quote";
-import { isAuctionNotStarted, recheckAtMs, scaleUp } from "./recheck";
+import { auctionNotStarted, recheckAtMs, scaleUp } from "./recheck";
 import {
   activePools,
   discoverPools,
@@ -652,10 +652,9 @@ export class RouteFiller {
   }
 
   /** A failure before anything was sent: short strategy-scoped backoff (or a skip while the auction has not started). */
-  private failed(orderHash: Hex, e: unknown): FillOutcome {
-    // The latest block predates the auction's start (Rootstock's ~30 s blocks lag
-    // the wall clock the app stamped it with): not a failure — try the next tick.
-    if (isAuctionNotStarted(e)) return this.skip(orderHash, "auction not started at the latest block");
+  private async failed(orderHash: Hex, order: Order, e: unknown): Promise<FillOutcome> {
+    const early = await auctionNotStarted(this.chain.pub, order, e);
+    if (early.reason) return this.skip(orderHash, early.reason);
     this.guard.onSimFail(orderHash, "route", Date.now());
     const reason = sanitize(errorReason(e));
     this.log(`✗ [route] ${orderHash} ${reason}`);
@@ -682,7 +681,7 @@ export class RouteFiller {
       try {
         await this.init();
       } catch (e) {
-        return this.failed(orderHash, e);
+        return this.failed(orderHash, order, e);
       }
       cls = classifyRoute(order, this.rc, this.extras(entry));
     }
@@ -705,7 +704,7 @@ export class RouteFiller {
       return await this.tryFill(orderHash, order, entry.announce.sig, fillable, cls, paths, entry.fillPermit);
     } catch (e) {
       // Nothing was sent (a sent tx is handled inside tryFill).
-      return this.failed(orderHash, e);
+      return this.failed(orderHash, order, e);
     }
   }
 

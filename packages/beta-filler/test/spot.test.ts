@@ -2,7 +2,7 @@
  * SPOT reserves (INVENTORY-POLICY §9, ./src/spot.ts): small tickets filled from the wallet,
  * valued at the pool with half its fee handed to the maker, quoted at a direct swap's gas; reserves kept in a band against USD₮0.
  */
-import { forLegPreFund, ItemOp, ItemPolicy, OrderSide, SETTLEMENT_ABI, withFillOnce, withItemPolicy, type Order } from "@1delta-x/sdk";
+import { forLegPreFund, ItemOp, ItemPolicy, OrderSide, packTiming, SETTLEMENT_ABI, withFillOnce, withItemPolicy, type Order } from "@1delta-x/sdk";
 import { decodeFunctionData, encodeAbiParameters, getAddress, keccak256, parseTransaction, RpcRequestError, zeroAddress, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { describe, expect, it } from "vitest";
@@ -451,6 +451,36 @@ describe("RBTC out (task 32 Part 2): spot fills the NativeUnwrapModule PULL shap
     expect(q.ok && q.candidate.native).toBe("unwrap");
     expect(await f.quoteInventory(USDRIF, getAddress(ROOTSTOCK.usdt0), 10n ** 19n, GAS_PRICE, false, true)).toMatchObject({ ok: false });
   });
+});
+
+describe("a bare revert before the auction's start (the node drops AuctionNotStarted's data)", () => {
+  const start = 1_800_000_000;
+  for (const path of ["inventory", "spot"] as const) {
+    it(`${path}: a skip with no backoff before the order's own start, a failure after it`, async () => {
+      const run = async (timestamp: bigint) => {
+        const { chain } = fakeChain({ [USD0.toLowerCase()]: 1_000_000_000n, [USDRIF.toLowerCase()]: 50n * E18 }, { received: 10n * E18, paid: 9_900_000n });
+        const pub = (chain as { pub: Record<string, unknown> }).pub;
+        const read = pub.readContract as (a: { functionName: string }) => Promise<unknown>;
+        pub.readContract = async (a: { functionName: string }) => {
+          if (a.functionName === "previewFill") throw new Error("RPC Request failed.");
+          return read(a);
+        };
+        pub.getBlock = async () => ({ number: 9n, timestamp });
+        const { s, guard } = spot(chain);
+        const f = new Filler(cfg, chain, new Budget({}), () => {}, () => {}, guard);
+        if (path === "spot") f.attachSpot(s);
+        const o = order(USDRIF, 10n * E18, USD0, 9_900_000n);
+        const e = entry({ ...o, timing: packTiming(start, 60, 0), legsOut: [{ ...o.legsOut[0]!, end: 9_800_000n }] });
+        return { r: await f.consider(e as never), blocked: guard.admit(e.orderHash, "inventory", Date.now()) };
+      };
+      const early = await run(BigInt(start) - 20n);
+      expect(early.r).toMatchObject({ status: "skipped", reason: expect.stringMatching(/auction not started.*20s before its start/) });
+      expect(early.blocked).toBeUndefined();
+      const late = await run(BigInt(start) + 20n);
+      expect(late.r).toMatchObject({ status: "failed" });
+      expect(late.blocked).toBeDefined();
+    });
+  }
 });
 
 describe("spot failure lines carry the node's message, code and revert data (order 0x6f70…dea3, 2026-12-05)", () => {

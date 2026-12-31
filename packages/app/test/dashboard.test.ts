@@ -3,7 +3,7 @@ import { hashOrderStruct, orderToJson, type Order } from "@1delta-x/sdk";
 import { encodeAbiParameters, zeroAddress } from "viem";
 
 import { pinnedToken } from "../src/config/markets";
-import { backingOf, dashStats, fillerName, nettedUsd, toDashFill, turnoverShares, type FillWire } from "../src/lib/dashboard";
+import { backingOf, dashStats, fillerName, groupSymbol, nettedUsd, toDashFill, turnoverShares, type FillWire } from "../src/lib/dashboard";
 import { hopsOf, hopUsd, SWAP_V3_TOPIC } from "../src/lib/turnover";
 import { buildOrder } from "../src/lib/order";
 
@@ -103,7 +103,7 @@ describe("dashboard fills", () => {
     const tx = { txHash: `0x${"ab".repeat(32)}` };
     const sell = toDashFill(30, wire(order("sell", 6n), 60n * 10n ** 18n, T0, { ...tx, logIndex: 1 }), usd); // USDRIF → USD₮0, $60
     const buy = toDashFill(30, wire(order("buy", 7n), 40n * 10n ** 18n, T0, { ...tx, logIndex: 2 }), usd); // USD₮0 → USDRIF, $40
-    const net = nettedUsd([sell, buy]);
+    const net = nettedUsd([sell, buy], (s) => groupSymbol(30, s));
     expect([net.get(sell.id), net.get(buy.id)]).toEqual([60, 0]); // $40 of it offset: $60 changed hands
     const s = dashStats(30, [sell, buy], (T0 + 60) * 1000, 7);
     expect([s.volume, s.turnover]).toEqual([60, 100]);

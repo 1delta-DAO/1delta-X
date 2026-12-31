@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { hashOrderStruct, orderToJson, PARTICIPATION_QUESTIONS, type Order } from "@1delta-x/sdk";
+import { hashOrderStruct, nativeBalanceOf, orderToJson, PARTICIPATION_QUESTIONS, type Order } from "@1delta-x/sdk";
 import { zeroAddress } from "viem";
 
 import { pinnedToken } from "@app/config/markets";
@@ -63,6 +63,24 @@ describe("the daily qualifier list", () => {
     expect(dayRows({ fills: [fill(sell(ALWAYS_EXCLUDED[0]!, 7n, 100), FROM + 1)], day: DAY_STR, prices: pricesFrom({}), qualifierUsd: 20, exclude: [] })).toEqual([]);
     expect(dayCsv(DAY_STR, rows).split("\n")[1]).toBe(`${DAY_STR},${A},25,1,0,true`);
     expect(() => dayWindow("25-10-2026")).toThrow(/YYYY-MM-DD/);
+  });
+
+  it("nets RBTC against WRBTC in one transaction, as the Dashboard does; DOC counts at $1", () => {
+    const usdt0 = pinnedToken(30, "USD₮0")!;
+    const wrbtc = pinnedToken(30, "WRBTC")!;
+    const swap = (nonce: bigint, pay: typeof usdt0, recv: typeof usdt0, amountIn: number, out: number) =>
+      buildOrder({ maker: A, side: "sell", pay, recv, amountIn, targetOut: out, minOut: out, ttlSeconds: 3600, decaySeconds: 0, solver: zeroAddress, nonce, now: FROM }).order;
+    // $15 of USD₮0 → raw RBTC and $12 of WRBTC → USD₮0, matched in one transaction.
+    const buy = swap(20n, usdt0, wrbtc, 15, 0.00015);
+    const toRbtc = { ...buy, legsOut: buy.legsOut.map((l) => ({ ...l, token: nativeBalanceOf(30)! })) };
+    const a = fill(toRbtc, FROM + 1);
+    const b = { ...fill(swap(21n, wrbtc, usdt0, 0.00012, 12), FROM + 1), txHash: a.txHash, logIndex: 1 };
+    const prices = pricesFrom({ [wrbtc.address.toLowerCase()]: 100_000 });
+    const day = (fills: FillWire[]) => dayRows({ fills, day: DAY_STR, prices, qualifierUsd: 20, exclude: [] });
+    expect(day([a, b])).toEqual([{ address: A, usd: 15, fills: 2, unsized: 0, qualifies: false }]);
+    // The same two fills in separate transactions are $27 of volume.
+    expect(day([a, { ...b, txHash: `0x${"ee".repeat(32)}` }])).toEqual([{ address: A, usd: 27, fills: 2, unsized: 0, qualifies: true }]);
+    expect(day([fill(swap(22n, pinnedToken(30, "DOC")!, usdt0, 25, 24.9), FROM + 2)])).toEqual([{ address: A, usd: 25, fills: 1, unsized: 0, qualifies: true }]);
   });
 
   it("groups a range of days, oldest first, and writes one CSV line per address and day", () => {

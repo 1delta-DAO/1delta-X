@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useReducer, useRef, useState } from "react";
 
-import { buildSoftCancel, encodeCancelOrders, signOrder, signSoftCancel } from "@1delta-x/sdk";
+import { buildSoftCancel, capUsdPer, encodeCancelOrders, nativeBalanceOf, signOrder, signSoftCancel } from "@1delta-x/sdk";
 import { createPublicClient, createWalletClient, custom, formatUnits, zeroAddress, type Address } from "viem";
 
 import { BOOK_IS_REMOTE, orderbook } from "./backend/book";
@@ -352,14 +352,16 @@ export default function App() {
       account: wallet.address,
       chainId,
       orders: allOrders,
-      baseUsd: (m) => {
-        const mk = safe(m);
-        return mk ? usdOf(mk.base) : undefined;
-      },
+      prices: usdPrices.table,
+      nativeBalance: nativeBalanceOf(chainId),
       chainOf: (m) => safe(m)?.chainId ?? -1,
     });
-  }, [wallet.address, capUsd, chainId, allOrders, usdOf]);
-  const ticketTotalUsd = payPx !== undefined && ticket.amount > 0 ? ticket.amount * payPx : undefined;
+  }, [wallet.address, capUsd, chainId, allOrders, usdPrices.table]);
+  // The pay token at the BOOK's price for the caps (stables at $1), not the market figure
+  // the ticket shows; the heuristic only when the price API has none.
+  const payAddress = pinnedToken(chainId, ticket.payToken)?.address;
+  const capPx = (payAddress ? capUsdPer(payAddress, { chainId, prices: usdPrices.table }) : undefined) ?? payPx;
+  const ticketTotalUsd = capPx !== undefined && ticket.amount > 0 ? ticket.amount * capPx : undefined;
   const betaCap =
     capUsd !== undefined
       ? { ...capCheck(capUsd, ticketTotalUsd, capOpenUsd), note: capLimitsNote(capUsd, BETA_TOTAL_FILL_CAP_USD[chainId]) }
@@ -478,8 +480,8 @@ export default function App() {
     if (payWei === undefined || payMeta.decimals === undefined) return undefined;
     const all = formatUnits(maxSpendableWei(payWei, false), payMeta.decimals);
     // "Max" never goes past the per-order pre-audit cap (floored to 6 decimals).
-    if (!betaCap || payPx === undefined || !(payPx > 0)) return all;
-    const room = Math.floor((Math.min(betaCap.capUsd, betaCap.leftUsd) / payPx) * 1e6) / 1e6;
+    if (!betaCap || capPx === undefined || !(capPx > 0)) return all;
+    const room = Math.floor((Math.min(betaCap.capUsd, betaCap.leftUsd) / capPx) * 1e6) / 1e6;
     return room < Number(all) ? String(room) : all;
   })();
   // 25 % / 50 % of the same spendable figure, exact in wei (floored).

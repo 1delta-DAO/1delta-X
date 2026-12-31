@@ -14,6 +14,7 @@ import {
   quoteToJson,
   ROOTSTOCK,
   sanitize,
+  spendsWalletUsdt0,
   type BookEntry,
   type Chain,
   type Config,
@@ -511,7 +512,7 @@ export class FillerDO extends DurableObject<Env> {
         const rbtc = await engine.chain.pub.getBalance({ address: engine.chain.me });
         const bal: Record<string, string> = { RBTC: formatEther(rbtc) };
         if (rbtc < ac.minRbtcWei) await a.raise("low:RBTC", `low RBTC: ${formatEther(rbtc)} < ${formatEther(ac.minRbtcWei)} (gas)`, now);
-        if (cfg.strategies.inventory && cfg.policy.buyUsdrif && ac.minUsdt0 > 0n) {
+        if (spendsWalletUsdt0(cfg) && ac.minUsdt0 > 0n) {
           const v = await balanceOf(engine.chain, cfg.tokens.usdt0);
           bal.USDT0 = fmtUnits(v, 6);
           if (v < ac.minUsdt0) await a.raise("low:USDT0", `low USDT0 inventory: ${fmtUnits(v, 6)} < ${fmtUnits(ac.minUsdt0, 6)}`, now);
@@ -527,6 +528,8 @@ export class FillerDO extends DurableObject<Env> {
       }
       // The redeem SOLVER's floats (task 32 B.7): USD₮0 below one max fill (the next
       // full-size order falls back, not redemption-backed), RBTC below LOW_RBTC_OPS exec fees.
+      // v2 draws on the wallet, whose balance `low:USDT0` watches: its own alert is that it
+      // can draw too little for any fill (an empty wallet, or a revoked approval).
       const rd = engine.redeem;
       if (rd) {
         try {
@@ -537,7 +540,7 @@ export class FillerDO extends DurableObject<Env> {
           const atTarget = f.rifTarget > 0n && f.rifPosition >= f.rifTarget;
           if (f.rifTarget > 0n && !atTarget && f.usdt0 < rd.rc.minFillUsd6) await a.raise("solver:rif-below-target", `redeem solver ${rd.solver}: RIF ${fmtUnits(f.rifPosition, 18)} below its target ${fmtUnits(f.rifTarget, 18)} and no USD₮0 float to build it`, now);
           if (f.rifTarget > 0n && f.rifPosition > f.rifTarget + (f.rifTarget * RIF_TARGET_EXCESS_BPS) / 10_000n) await a.raise("solver:rif-above-target", `redeem solver ${rd.solver}: RIF ${fmtUnits(f.rifPosition, 18)} above its target ${fmtUnits(f.rifTarget, 18)}: ${fmtUnits(f.rifPosition - f.rifTarget, 18)} RIF to recycle (withdraw-solver-rif)${rd.rifMode().kind === "share" ? ", or top the USD₮0 up" : ""}`, now);
-          if (f.lowUsdt0 && f.rifTarget === 0n) await a.raise("low:solver-USDT0", `redeem solver ${rd.solver}: USD₮0 float ${fmtUnits(f.usdt0, 6)} below one max fill ${fmtUnits(f.maxFill, 6)}`, now);
+          if (f.lowUsdt0 && f.rifTarget === 0n) await a.raise("low:solver-USDT0", rd.rc.v2 ? `redeem solver ${rd.solver}: ${fmtUnits(f.usdt0, 6)} USD₮0 to draw from the wallet (balance and approval), below the smallest fill ${fmtUnits(rd.rc.minFillUsd6, 6)}` : `redeem solver ${rd.solver}: USD₮0 float ${fmtUnits(f.usdt0, 6)} below one max fill ${fmtUnits(f.maxFill, 6)}`, now);
           if (f.lowRbtc) await a.raise("low:solver-RBTC", `redeem solver ${rd.solver}: RBTC float ${formatEther(f.rbtc)} below ${LOW_RBTC_OPS} MoC exec fees (${formatEther(f.execFee * LOW_RBTC_OPS)})`, now);
           if (rd.subsidyLeftUsd6() === 0n) await a.raise("redeem:subsidy", `REDEMPTION_SUBSIDY_USD spent (${fmtUnits(rd.subsidySpentUsd6, 6)}): USDRIF sells now fall back, not redemption-backed`, now);
         } catch (e) {
