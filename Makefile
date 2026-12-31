@@ -247,6 +247,10 @@ build-all:
 # fixed `--fuzz-seed` here ONLY — the global config stays seedless so normal
 # `forge test` keeps exploring.
 #
+# `--force`: the seed alone does not fix the fuzz inputs. On a warm build cache forge
+# 1.5.1 draws different ones than on a clean build, which is what CI has, so a warm
+# baseline fails there. Use CI's forge version too (gas.yml): `make gas FORGE=<path>`.
+#
 #   make gas         # regenerate the committed baseline after an intended change
 #   make gas-check   # CI gate: fail if any core test's gas moved from the baseline
 #   make gas-diff    # show per-test gas deltas vs the baseline (no fail)
@@ -284,15 +288,15 @@ modules-check:
 
 ## Regenerate the committed gas baseline (.gas-snapshot) for the core package.
 gas:
-	FOUNDRY_PROFILE=core $(FORGE) snapshot --fuzz-seed $(GAS_SEED)
+	FOUNDRY_PROFILE=core $(FORGE) snapshot --force --fuzz-seed $(GAS_SEED)
 
 ## Fail if any core test's gas moved from the committed baseline.
 gas-check:
-	FOUNDRY_PROFILE=core $(FORGE) snapshot --check --fuzz-seed $(GAS_SEED)
+	FOUNDRY_PROFILE=core $(FORGE) snapshot --force --check --fuzz-seed $(GAS_SEED)
 
 ## Show per-test gas deltas vs the committed baseline.
 gas-diff:
-	FOUNDRY_PROFILE=core $(FORGE) snapshot --diff --fuzz-seed $(GAS_SEED)
+	FOUNDRY_PROFILE=core $(FORGE) snapshot --force --diff --fuzz-seed $(GAS_SEED)
 
 # ── Deploy-size gate ─────────────────────────────────────────────────────────
 #
