@@ -1,7 +1,6 @@
 import { DEFAULT_ADMISSION, type AdmissionPolicy, type OrderbookConfig } from "@1delta-x/orderbook/pure";
+import { BETA_CAP_USD } from "@1delta-x/sdk";
 import { isAddress, zeroAddress, type Address } from "viem";
-
-import { BETA_CAP_USD_DEFAULT } from "./betaCap";
 
 /**
  * The worker's bindings. Every knob is a `[vars]` string (see `wrangler.toml`);
@@ -297,6 +296,6 @@ export function loadConfig(env: Env): WorkerConfig {
     // retry) a dead RPC costs one sweep about a minute, not (chunks + 64) × 16 s.
     verifier: { maxRecheckCalls: 16, maxSweepMs: 60_000 },
     ...(raffleId ? { raffleId } : {}),
-    betaCapUsd: num(env.BETA_CAP_USD, BETA_CAP_USD_DEFAULT[chainId] ?? 0, "BETA_CAP_USD"),
+    betaCapUsd: num(env.BETA_CAP_USD, BETA_CAP_USD[chainId] ?? 0, "BETA_CAP_USD"),
   };
 }
