@@ -42,6 +42,8 @@ export const world = {
   sent: [] as Sent[],
   mined: 0,
   rbtc: 10n ** 18n,
+  /** Every ERC-20 `balanceOf`, raw units (1,000 USDT0). */
+  tokenBalance: 10n ** 9n,
   /** Subrequests each fake RPC call is billed as (to exercise the per-tick bound). */
   rpcCost: 1,
   rpcCalls: 0,
@@ -74,6 +76,7 @@ export function resetWorld(): void {
     sent: [],
     mined: 0,
     rbtc: 10n ** 18n,
+    tokenBalance: 10n ** 9n,
     rpcCost: 1,
     rpcCalls: 0,
     previews: 0,
@@ -206,7 +209,7 @@ function fakeChain(account: { address: Address; signTransaction: unknown }, coun
         }
         case "previewBump": return 0n; // the route plan's minBumpBps (task 08)
         case "decimals": return 6;
-        case "balanceOf": return 10n ** 9n;
+        case "balanceOf": return world.tokenBalance;
       }
       throw new Error(`unexpected read ${functionName}`);
     },

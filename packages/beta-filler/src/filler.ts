@@ -21,7 +21,6 @@ import {
   quoteUsdt0ForUsdrif,
   quoteUsdt0ToUsdrif,
   quoteWrbtcToUsdt0,
-  readHead,
   rifForUsdrif,
   walletMix,
   type Chain,
@@ -29,7 +28,7 @@ import {
 import { MOC_FEE_BPS, type Config } from "./config";
 import { gasShape, GasRatios } from "./gasRatio";
 import { broadcast, estimateAndBroadcast, Guard } from "./guard";
-import { isAuctionNotStarted, recheckAtMs, scaleUp } from "./recheck";
+import { auctionNotStarted, recheckAtMs, scaleUp } from "./recheck";
 import {
   Budget,
   capFillAmount,
@@ -194,8 +193,8 @@ export class Filler {
       if (blocked) return { ...this.skip(orderHash, blocked.reason), final: blocked.global };
       return await this.tryFill(orderHash, order, entry.announce.sig, fillable, cls.direction);
     } catch (e) {
-      // The latest block predates the auction's start (blocks lag the wall clock): try the next tick.
-      if (isAuctionNotStarted(e)) return this.skip(orderHash, "auction not started at the latest block");
+      const early = await auctionNotStarted(this.chain.pub, order, e);
+      if (early.reason) return this.skip(orderHash, early.reason);
       // Nothing was sent (a sent tx is handled inside tryFill): short strategy-scoped backoff.
       this.guard.onSimFail(orderHash, "inventory", Date.now());
       const reason = sanitize(e instanceof Error ? e.message.split("\n")[0]! : String(e));
@@ -223,14 +222,10 @@ export class Filler {
       };
       return await this.spot!.fill(host, entry, tokenIn, tokenOut, permit, nativeOut);
     } catch (e) {
-      if (isAuctionNotStarted(e)) return this.skip(orderHash, "auction not started at the latest block");
-      // A node that drops the revert data hides AuctionNotStarted behind a bare revert, and
-      // the backoff then outlives a ~5-minute ticket: read the head and decide from the
-      // order's own timing instead.
-      const head = await readHead(this.chain.pub);
-      const start = BigInt(unpackTiming(entry.announce.order.timing).decayStartTime);
-      if (head && head.timestamp < start) return this.skip(orderHash, `auction not started at the latest block (#${head.number}, ${start - head.timestamp}s before its start)`);
+      const { reason: early, head } = await auctionNotStarted(this.chain.pub, entry.announce.order, e);
+      if (early) return this.skip(orderHash, early);
       this.guard.onSimFail(orderHash, "inventory", Date.now());
+      const start = BigInt(unpackTiming(entry.announce.order.timing).decayStartTime);
       const reason = sanitize(`${errLine(e)}${head ? ` at head #${head.number} (+${head.timestamp - start}s into the auction)` : ""}`);
       this.log(`✗ [inventory] spot ${orderHash} ${reason}`);
       return { orderHash, status: "failed", reason, strategy: "inventory" };

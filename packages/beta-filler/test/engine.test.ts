@@ -841,6 +841,27 @@ describe("a decaying order is re-quoted when its gate is predicted to pass (fake
     expect(r.outcomes[0]).toMatchObject({ status: "skipped", reason: expect.stringMatching(/auction not started/) });
     expect(e.guard.admit(entry("01").orderHash, "route", Date.now())).toBeUndefined();
   });
+
+  it("the same behind a bare revert, by the order's own start; a fixed-price order's failure stays a failure", async () => {
+    const run = async (over: Partial<Order>) => {
+      const { w, chain } = world();
+      w.owedAt = () => {
+        throw new Error("RPC Request failed.");
+      };
+      (chain as unknown as { pub: Record<string, unknown> }).pub.getBlock = async () => ({ number: 9n, timestamp: BigInt(T0) - 60n });
+      const { e } = await engineFor(chain);
+      at(T0);
+      const r = await e.tick({ fetchEntries: async () => [entry("01", over)] as never, rebalance: false });
+      return { out: r.outcomes[0], blocked: e.guard.admit(entry("01").orderHash, "route", Date.now()) };
+    };
+    const legsOut = [{ ...order().legsOut[0]!, end: order().legsOut[0]!.start - 1n }];
+    const decaying = await run({ timing: packTiming(T0, 60, 0), legsOut });
+    expect(decaying.out).toMatchObject({ status: "skipped", reason: expect.stringMatching(/auction not started/) });
+    expect(decaying.blocked).toBeUndefined();
+    const fixed = await run({ timing: packTiming(T0, 0, 0) });
+    expect(fixed.out).toMatchObject({ status: "failed" });
+    expect(fixed.blocked).toBeDefined();
+  });
 });
 
 describe("profitableAt", () => {

@@ -27,7 +27,7 @@ import { broadcast, type Guard, type PendingTx, type Resolution } from "./guard"
 import type { BookEntry } from "./intake";
 import { capFillAmount, exclusivityFor, fillOnceBlocker, fmtUnits, isDeltaVerify as isDeltaVerifyOrder, isFixedPrice, plainShape, type Verdict } from "./policy";
 import type { PricedCandidate } from "./quote";
-import { isAuctionNotStarted, recheckAtMs } from "./recheck";
+import { auctionNotStarted, recheckAtMs } from "./recheck";
 import { sanitize } from "./sanitize";
 
 /**
@@ -193,7 +193,10 @@ export interface SolverFloats {
   /** The funder's RIF a fill may draw on, and whether it has approved the solver. */
   funderRif: bigint;
   funderApproved: boolean;
-  /** USD₮0 below one max fill / RBTC below {@link LOW_RBTC_OPS} ops (B.7). */
+  /**
+   * USD₮0 below one max fill (v2, which keeps no float: what it can draw from the wallet is
+   * below REDEEM_MIN_FILL_USD, so it fills nothing) / RBTC below {@link LOW_RBTC_OPS} ops (B.7).
+   */
   lowUsdt0: boolean;
   lowRbtc: boolean;
   /** RIF-target mode (0 = off) and the solver's own RIF position against it ({@link RedeemFiller.rifPosition}). */
@@ -384,9 +387,9 @@ export class RedeemFiller {
       if (blocked) return { ...this.fallback(orderHash, blocked.reason), final: blocked.global };
       return await this.tryFill(entry);
     } catch (e) {
-      // The latest block predates the auction's start (blocks lag the wall clock): try the
-      // next tick, no backoff. A backoff here hands a fresh order to the other strategies.
-      if (isAuctionNotStarted(e)) return { orderHash, status: "skipped", reason: "auction not started at the latest block", strategy: "redeem" };
+      // Not started yet: no backoff, which would hand a fresh order to the other strategies.
+      const early = await auctionNotStarted(this.chain.pub, entry.announce.order, e);
+      if (early.reason) return { orderHash, status: "skipped", reason: early.reason, strategy: "redeem" };
       // Nothing was sent (a sent tx is handled inside tryFill): a short strategy-scoped
       // backoff, and the order falls through to the next strategy (not `final`).
       this.guard.onSimFail(orderHash, "redeem", Date.now());
@@ -1226,7 +1229,7 @@ export class RedeemFiller {
       execFee: cap.execFee,
       funderRif: fund.available,
       funderApproved: fund.allowance > 0n,
-      lowUsdt0: cap.bal < cap.maxFill,
+      lowUsdt0: cap.bal < (this.rc.v2 ? this.rc.minFillUsd6 : cap.maxFill),
       lowRbtc: cap.rbtc < cap.execFee * LOW_RBTC_OPS,
       rifTarget: pos.target,
       rifPosition: pos.position,

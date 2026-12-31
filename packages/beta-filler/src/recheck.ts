@@ -1,5 +1,6 @@
 import { BLOCK_CLOCK_BIT, bumpBps, isProportional, PRIORITY_AUCTION_BIT, unpackTiming, type Order } from "@1delta-x/sdk";
 
+import { readHead, type Chain, type Head } from "./chain";
 import { AUCTION_RECHECK_MS } from "./config";
 import { isFixedPrice } from "./policy";
 
@@ -108,8 +109,28 @@ export function recheckAtMs(
 /** `AuctionNotStarted()` — the order's decay start is after the block the call ran on. */
 const AUCTION_NOT_STARTED = "0xeffaea80";
 
+/**
+ * Every strategy's first question about a failure BEFORE anything was sent: is it only that
+ * the latest block predates the auction's start (Rootstock's ~30 s blocks lag the wall clock
+ * the app stamped the order with)? Then `reason` says so and the order is tried again next
+ * tick, with no backoff: one of 30 s and up can outlive a ~5-minute ticket.
+ *
+ * A node that drops the revert data hides `AuctionNotStarted` behind a bare revert, so
+ * without it the head is read and the order's own start decides. A fixed-price order has no
+ * auction to wait for: its failure is always a real one. `head` = the block read, if any.
+ */
+export async function auctionNotStarted(pub: Chain["pub"], order: Order, e: unknown): Promise<{ reason?: string; head?: Head }> {
+  if (isAuctionNotStarted(e)) return { reason: "auction not started at the latest block" };
+  const head = await readHead(pub);
+  if (!head) return {};
+  if (isFixedPrice(order)) return { head };
+  const blocks = ((order.timing >> BLOCK_CLOCK_BIT) & 1n) === 1n;
+  const left = BigInt(unpackTiming(order.timing).decayStartTime) - (blocks ? head.number : head.timestamp);
+  return left > 0n ? { reason: `auction not started at the latest block (#${head.number}, ${left}${blocks ? " blocks" : "s"} before its start)`, head } : { head };
+}
+
 /** Whether a preview reverted because the auction has not started at the latest block. */
-export function isAuctionNotStarted(e: unknown): boolean {
+function isAuctionNotStarted(e: unknown): boolean {
   let cur = e as { name?: unknown; message?: unknown; cause?: unknown; data?: unknown; signature?: unknown } | undefined;
   for (let i = 0; cur && i < 6; i++) {
     if (typeof cur.signature === "string" && cur.signature.toLowerCase() === AUCTION_NOT_STARTED) return true;
