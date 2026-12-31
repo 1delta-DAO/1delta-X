@@ -1,5 +1,7 @@
+import { isUsdStable } from "@1delta-x/sdk";
+
 import { TOKENS } from "@app/config/markets";
-import { nettedUsd, toDashFill, type FillWire } from "@app/lib/dashboard";
+import { groupSymbol, nettedUsd, toDashFill, type FillWire } from "@app/lib/dashboard";
 
 /**
  * The daily qualifier list — what the operator evaluates by hand each morning.
@@ -26,7 +28,6 @@ export const ALWAYS_EXCLUDED = [
   "0xebbbf5719b699a450b2537852e4286a7e69bb1ad", // RouteSandbox v3
   "0xb6107a1dea7ae04129abc27ce607249049f3c735", // NativeUnwrapModule
 ];
-const STABLES = ["USD₮0", "USDT", "USDC.e", "USDRIF"];
 export const DAY = 86_400;
 
 export interface DayRow {
@@ -53,7 +54,7 @@ export function dayWindow(day: string): [number, number] {
 export function pricesFrom(table: Record<string, number>, chainId = 30): Record<string, number> {
   const prices: Record<string, number> = {};
   for (const [sym, t] of Object.entries(TOKENS[chainId] ?? {})) {
-    if (STABLES.includes(sym)) prices[sym] = 1;
+    if (isUsdStable(chainId, t.address)) prices[sym] = 1;
     else if (table[t.address] !== undefined) prices[sym] = table[t.address]!;
   }
   if (prices.WRBTC !== undefined) prices.RBTC = prices.WRBTC;
@@ -62,9 +63,10 @@ export function pricesFrom(table: Record<string, number>, chainId = 30): Record<
 
 export function dayRows(args: { fills: readonly FillWire[]; day: string; prices: Record<string, number>; qualifierUsd: number; exclude: readonly string[]; chainId?: number }): DayRow[] {
   const [from, to] = dayWindow(args.day);
+  const chainId = args.chainId ?? 30;
   const excluded = new Set([...ALWAYS_EXCLUDED, ...args.exclude.map((a) => a.toLowerCase())]);
-  const dash = args.fills.filter((f) => typeof f.at === "number" && f.at >= from && f.at < to).map((f) => toDashFill(args.chainId ?? 30, f, (s) => args.prices[s]));
-  const share = nettedUsd(dash);
+  const dash = args.fills.filter((f) => typeof f.at === "number" && f.at >= from && f.at < to).map((f) => toDashFill(chainId, f, (s) => args.prices[s]));
+  const share = nettedUsd(dash, (s) => groupSymbol(chainId, s));
   const byMaker = new Map<string, { usd: number; fills: number; unsized: number }>();
   for (const f of dash) {
     if (excluded.has(f.maker)) continue;

@@ -24,7 +24,7 @@ at build time:
 - the USD price feed (`lib/usdPrices`)
 - the theme hook and the stylesheet
 
-The qualifier list therefore values fills exactly as the Dashboard shows them (`src/qualifiers.ts`).
+The qualifier list therefore sizes and nets fills as the Dashboard does (`src/qualifiers.ts`), RBTC and WRBTC as one market. One difference: it counts the $1 stables at exactly $1, not at the price feed's figure.
 
 ## Run locally
 
