@@ -396,7 +396,10 @@ WORD0_EXEMPT = {
 #     delivery (`requireDelivered`) or pre-check the position (`WouldBorrow`).
 # The allow-list names the venues verified to clamp; a module joins it when its
 # venue is found to clamp, and must then carry the bound on its take seam.
-CAP_FORWARD = re.compile(r"\b(\w+)\s*<\s*amount\s*\?\s*\1\s*:\s*amount")
+CAP_FORWARD = re.compile(
+    r"\b(\w+)\s*<=?\s*amount\s*\?\s*\1\s*:\s*amount\b"
+    r"|\b(\w+)\s*>=?\s*amount\s*\?\s*amount\s*:\s*\2\b"
+)
 CLAMPING_VENUE_MODULES = {
     "AaveV4WithdrawModule": "Aave v4 Spoke.withdraw clamps to supplied assets",
     "VenusTakerModule": "Venus redeem/borrow measured; treasury fee / FoT short",
@@ -417,24 +420,34 @@ DELIVERY_BOUND = re.compile(r"FullFillGuard\.requireDelivered\s*\(|\bWouldBorrow
 # then forwarded short and {Core._payInputsToSolver} billed the gap to the MAKER'S
 # WALLET while the maker kept the full debt.
 #
-# So the comment-stripped body is split on its `if (op == …) { } else if (op == …)
-# { } else { }` ladder, and each branch is checked over what IT reaches (the other
-# branches' blocks are blanked before the call closure is recomputed, so a helper
-# only a sibling calls does not lend this branch its bound). A function with no
-# ladder is one branch, labelled `takeOnBehalf`.
+# So each `op` is checked over what IT executes. {_for_op} walks the comment-stripped
+# statements with the op fixed: an `if` that tests the op keeps only the arm that op
+# takes, and nothing after a `return` / `revert` survives, so neither a sibling's
+# block nor the code behind an early-return rung lends this op its bound. The call
+# closure is recomputed from what is left, so a helper only a sibling calls does not
+# either. The op test may be spelled `op == …`, `Op(op) == Op.X`, `x == uint8(Op.X)`,
+# reversed, or `!=`. `else` is the op no test names; a seam that never tests an op is
+# one branch, labelled `takeOnBehalf`.
 #
 # A branch is held to the bound when it MEASURES A DELTA AND FORWARDS IT: a
 # `balanceOf(address(this))` of a token that the branch then transfers to
-# `receiver`, or a `min(received, amount)` forward of any measured amount. A branch the venue pays `receiver` directly is not measured here —
-# the core measures that arrival itself — and a self-balance read that only floors
-# a value-IN leg (`_returnUnused`) is not a delivery. The bound is
-# `requireDelivered`, a `WouldBorrow` pre-check, or the same assertion hand-rolled
-# (`if (got < amount) revert …` — `RiverProceeds.settle`, Fluid's native path).
+# `receiver`, a transfer to `receiver` of a measured delta, or a
+# `min(received, amount)` ternary. A branch the venue pays `receiver` directly is not
+# measured here — the core measures that arrival itself — and a self-balance read that
+# only floors a value-IN leg (`_returnUnused`) is not a delivery.
 #
-# COVERAGE LIMIT: the split is on the `op` ladder only. A `BalanceMode` Full/Exact
-# fork INSIDE one op branch is still searched as a whole, so a bounded `Full` arm
-# vouches for its `Exact` sibling — that pairing is what CLAMPING_VENUE_MODULES
-# (above) exists for, and what an Exact arm on an exact-or-revert venue relies on.
+# The bound is `requireDelivered`, a `WouldBorrow` pre-check, or the same assertion
+# hand-rolled (`if (got < amount) revert …` — `RiverProceeds.settle`, Fluid's native
+# path). Hand-rolled, the compared value must BE the delta: a local assigned from
+# `<self-balance read> - …`, optionally plus another account's delta. A pre-call
+# liquidity check (`if (cash < amount) revert`) bounds nothing that was delivered.
+#
+# COVERAGE LIMIT: only `if`s that test the op are resolved. A dispatch through a
+# ternary or a bool local (`bool open = op == …; if (open)`) keeps both arms, and a
+# `BalanceMode` Full/Exact fork INSIDE one op branch is still searched as a whole, so a
+# bounded `Full` arm vouches for its `Exact` sibling — that pairing is what
+# CLAMPING_VENUE_MODULES (above) exists for, and what an Exact arm on an
+# exact-or-revert venue relies on.
 #
 # VENUE_EXACT_BRANCHES is the escape hatch: a branch whose venue call transfers
 # EXACTLY the requested amount or reverts, so the measured delta is defence in
@@ -444,11 +457,27 @@ DELIVERY_BOUND = re.compile(r"FullFillGuard\.requireDelivered\s*\(|\bWouldBorrow
 # scope (module-security-model, assumption A1); a venue that only fails that way
 # on such a reserve is still exact here. Venus is deliberately NOT a row: its BSC
 # markets are where A1 is weakest, so its borrow branch carries the bound (M2).
-TAKE_BRANCH_BOUND = re.compile(
-    r"FullFillGuard\.requireDelivered\s*\(|\bWouldBorrow\b"
-    r"|\bif\s*\([^;{}]*<\s*amount\s*\)\s*revert\b"
+_SELF_BALANCE = (
+    r"(?:SafeTransferLib\.balanceOf\(\s*[^;,]+,\s*address\(this\)\s*\)"
+    r"|[\w.]+(?:\((?:[^()]|\([^()]*\))*\))?\.balanceOf\(\s*address\(this\)\s*\)"
+    r"|address\(this\)\.balance)"
 )
-OP_LADDER_HEAD = re.compile(r"\bif\s*\(\s*_?op\s*==")
+SELF_DELTA = re.compile(r"\b(\w+)\s*=\s*" + _SELF_BALANCE + r"\s*-")
+ANY_DELTA = re.compile(r"\b(\w+)\s*=\s*[^;=]*\bbalanceOf\([^;]*\)\s*-")
+HAND_ROLLED_BOUND = re.compile(
+    r"\bif\s*\(\s*(?:([\w\s+]+?)\s*<\s*amount|amount\s*>\s*([\w\s+]+?))\s*\)\s*\{?\s*revert\b"
+)
+# `amount < x ? amount : x` is also how a repay is clamped to the debt, so this order
+# counts as a delivery cap only when `x` is a measured delta.
+CAP_AMOUNT_FIRST = re.compile(r"\bamount\s*(?:<=?\s*(\w+)\s*\?\s*amount\s*:|>=?\s*(\w+)\s*\?\s*\w+\s*:\s*amount\b)")
+# The op a condition tests, in every spelling: (operator, tested value).
+OP_TEST = re.compile(
+    r"\b_?op\b[)\s]*(?P<o1>[=!]=)\s*(?:\w+\s*\(\s*)*(?P<k1>[\w.]+)"
+    r"|(?P<o2>[=!]=)\s*(?:\w+\s*\(\s*)*(?P<k2>(?:\w+\.)*Op\.\w+)"
+    r"|\b(?P<k3>Op\.\w+)[)\s]*(?P<o3>[=!]=)"
+)
+IF_HEAD = re.compile(r"\s*if\s*\(")
+ELSE_HEAD = re.compile(r"\s*else\b")
 VENUE_EXACT_BRANCHES = {
     ("AaveV2BorrowModule", "takeOnBehalf"): (
         "Aave v2 LendingPool.borrow: validateBorrow reverts on liquidity/health/mode, then "
@@ -470,82 +499,142 @@ VENUE_EXACT_BRANCHES = {
 }
 
 
-def _block_end(text: str, open_brace: int) -> int:
+def _op_tests(cond: str) -> list:
+    """[(is_equality, op name)] for every op comparison in `cond`."""
+    return [
+        ((m["o1"] or m["o2"] or m["o3"]) == "==", (m["k1"] or m["k2"] or m["k3"]).split(".")[-1])
+        for m in OP_TEST.finditer(cond)
+    ]
+
+
+def _op_verdict(cond: str, op: str):
+    """Whether `cond` holds for `op`: True, False, or None when it also depends on
+    something else (or does not test the op at all)."""
+    tests = _op_tests(cond)
+    if not tests or re.search(r"!\s*\(", cond):
+        return None
+    if len(tests) == 1 and "&&" not in cond and "||" not in cond:
+        is_eq, name = tests[0]
+        return (name == op) == is_eq
+    if not all(is_eq for is_eq, _ in tests):
+        return None
+    if any(name == op for _, name in tests):
+        return None if "&&" in cond else True
+    return False if all(OP_TEST.search(part) for part in cond.split("||")) else None
+
+
+def _statement_end(text: str, i: int) -> int:
+    """End of the statement starting at `i`; an `if` includes its `else` chain."""
+    head = IF_HEAD.match(text, i)
+    if head:
+        end = _statement_end(text, head.end() + len(arg_span(text, head.end() - 1)) + 1)
+        tail = ELSE_HEAD.match(text, end)
+        return _statement_end(text, tail.end()) if tail else end
     depth = 0
-    for k in range(open_brace, len(text)):
-        if text[k] == "{":
+    for k in range(i, len(text)):
+        c = text[k]
+        if c in "([{":
             depth += 1
-        elif text[k] == "}":
+        elif c in ")]}":
             depth -= 1
-            if depth == 0:
+            # `x.call{value: v}("")` closes a brace mid-statement
+            if c == "}" and depth == 0 and not text[k + 1 :].lstrip().startswith("("):
                 return k + 1
+        elif c == ";" and depth == 0:
+            return k + 1
     return len(text)
 
 
-def op_ladder(text: str) -> list:
-    """The first `if (op == …) {…} else if (op == …) {…} else {…}` ladder in `text`,
-    as [(label, block_start, block_end)]. Label = the `Op.X` names in the condition
-    joined by `|` (`"else"` for a trailing else block). An `else revert …;` tail has
-    no block and adds no branch — it is the rule-7 reject."""
-    for m in OP_LADDER_HEAD.finditer(text):
-        if text[: m.start()].rstrip().endswith("else"):
-            continue  # a middle rung; the head is earlier
-        blocks = []
-        i = m.start()
-        while True:
-            rung = re.compile(r"\s*(?:else\s+)?if\s*\(" if blocks else r"if\s*\(").match(text, i)
-            if not rung:
-                break
-            paren = rung.end() - 1
-            cond = arg_span(text, paren)
-            brace = re.compile(r"\s*\{").match(text, paren + len(cond) + 2)
-            if not brace or not re.search(r"\b_?op\s*==", cond):
-                break
-            end = _block_end(text, brace.end() - 1)
-            label = "|".join(re.findall(r"\bOp\.(\w+)", cond)) or cond.strip()
-            blocks.append((label, brace.end() - 1, end))
-            i = end
-            if re.compile(r"\s*else\s+if\b").match(text, i):
-                continue
-            tail = re.compile(r"\s*else\s*\{").match(text, i)
-            if tail:
-                blocks.append(("else", tail.end() - 1, _block_end(text, tail.end() - 1)))
-            break
-        if blocks:
-            return blocks
-    return []
+def _for_op(text: str, op: str) -> tuple:
+    """(what `op` executes of the statements in `text`, whether it always exits)."""
+    out, i = [], 0
+    while text[i:].strip():
+        end = _statement_end(text, i)
+        stmt = text[i:end].strip()
+        i = end
+        head = IF_HEAD.match(stmt)
+        if head:
+            cond = arg_span(stmt, head.end() - 1)
+            start = head.end() + len(cond) + 1
+            then_end = _statement_end(stmt, start)
+            tail = ELSE_HEAD.match(stmt, then_end)
+            verdict = _op_verdict(cond, op)
+            out.append(f"if ({cond})")
+            exits = True
+            if verdict is not False:
+                kept, exits = _for_op(stmt[start:then_end], op)
+                out.append(kept)
+            if verdict is not True:
+                kept, else_exits = _for_op(stmt[tail.end() :] if tail else "", op)
+                out.append("else " + kept)
+                exits = exits and else_exits
+            if exits:
+                return "\n".join(out), True
+        elif stmt.endswith("}") and not stmt.startswith("assembly"):
+            depth = 0
+            for k in range(len(stmt) - 1, -1, -1):
+                depth += (stmt[k] == "}") - (stmt[k] == "{")
+                if depth == 0:
+                    break
+            kept, exits = _for_op(stmt[k + 1 : -1], op)
+            out.append(stmt[: k + 1] + kept + "}")
+            if exits and stmt[:k].strip() in ("", "unchecked"):
+                return "\n".join(out), True
+        else:
+            out.append(stmt)
+            if re.match(r"(?:return|revert)\b", stmt):
+                return "\n".join(out), True
+    return "\n".join(out), False
 
 
 def take_branches(fns: dict, entry: str) -> list:
-    """[(label, reach)] — `entry`'s reachable text once per `op` branch (see rule 9
-    per-branch above), or one `(entry, reach)` when no ladder is reached."""
+    """[(label, reach)] — `entry`'s reachable text once per `op` (see rule 9
+    per-branch above), or one `(entry, reach)` when nothing it reaches tests an op."""
     closure = _closure(fns, entry)
+    ops = {}
     for f in closure:
-        ladder = op_ladder(fns[f])
-        if not ladder:
-            continue
-        out = []
-        for idx, (label, _a, _b) in enumerate(ladder):
-            text = fns[f]
-            for jdx, (_l, a, b) in enumerate(ladder):
-                if jdx != idx:
-                    text = text[:a] + " " * (b - a) + text[b:]
-            fx = dict(fns)
-            fx[f] = text
-            out.append((label, "\n".join(fx[n] for n in _closure(fx, entry))))
-        return out
-    return [(entry, "\n".join(fns[n] for n in closure))] if closure else []
+        for m in IF_HEAD.finditer(fns[f]):
+            ops.update((name, None) for _, name in _op_tests(arg_span(fns[f], m.end() - 1)))
+    if not ops:
+        return [(entry, "\n".join(fns[n] for n in closure))] if closure else []
+    out = []
+    for op in [*ops, "else"]:
+        fx = {}
+        for f in closure:
+            brace = fns[f].find("{")
+            fx[f] = fns[f][: brace + 1] + _for_op(fns[f][brace + 1 : -1], op)[0] + "}"
+        out.append((op, "\n".join(fx[n] for n in _closure(fx, entry))))
+    return out
 
 
 def forwards_measured_delta(reach: str) -> bool:
-    """A `balanceOf(address(this))` token that the same text transfers to `receiver`,
-    or any `min(received, amount)` forward (`CAP_FORWARD` — also the native paths,
-    which measure `address(this).balance` and forward the wrapped delta)."""
+    """See "A branch is held to the bound when" above. The delta forms also cover the
+    native paths, which measure `address(this).balance` and forward the wrapped token."""
     if CAP_FORWARD.search(reach):
         return True
-    for a, b in SELF_BAL_TOKEN.findall(reach):
-        v = re.escape(a or b)
-        if re.search(r"safeTransfer\s*\(\s*" + v + r"\s*,\s*receiver\b|(?<![\w.])" + v + r"\.safeTransfer\s*\(\s*receiver\b", reach):
+    deltas = set(SELF_DELTA.findall(reach))
+    if any((m.group(1) or m.group(2)) in deltas for m in CAP_AMOUNT_FIRST.finditer(reach)):
+        return True
+    tokens = {a or b for a, b in SELF_BAL_TOKEN.findall(reach)}
+    for m in re.finditer(r"(?:\bIERC20\(\s*([\w.\[\]]+)\s*\)|([\w.\[\]]+))\.(?:safeTransfer|transfer)\s*\(", reach):
+        args = arg_span(reach, m.end() - 1)
+        member = re.match(r"\s*receiver\s*,", args)
+        library = re.match(r"\s*([^,]+?)\s*,\s*receiver\s*,", args)
+        if not member and not library:
+            continue
+        token = library.group(1) if library else m.group(1) or m.group(2)
+        if token in tokens or deltas.intersection(re.findall(r"\w+", args)):
+            return True
+    return False
+
+
+def carries_delivery_bound(reach: str) -> bool:
+    if DELIVERY_BOUND.search(reach):
+        return True
+    own, any_account = set(SELF_DELTA.findall(reach)), set(ANY_DELTA.findall(reach))
+    for m in HAND_ROLLED_BOUND.finditer(reach):
+        terms = {t.strip() for t in (m.group(1) or m.group(2)).split("+")}
+        if terms & own and terms <= own | any_account:
             return True
     return False
 
@@ -1104,7 +1193,7 @@ def main() -> int:
                 branch_fns = dict(file_fns)
                 branch_fns.update(all_functions(body))
                 for label, reach in take_branches(branch_fns, "takeOnBehalf"):
-                    if not forwards_measured_delta(reach) or TAKE_BRANCH_BOUND.search(reach):
+                    if not forwards_measured_delta(reach) or carries_delivery_bound(reach):
                         continue
                     if (name, label) in VENUE_EXACT_BRANCHES:
                         continue

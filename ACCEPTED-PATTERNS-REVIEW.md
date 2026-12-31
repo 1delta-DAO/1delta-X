@@ -440,13 +440,13 @@ normal rounding tolerance in any pro-rata system.
 `withdrawAtMaturity` before maturity pays `assetsDiscounted < amount`, and the core
 bills `owed − assetsDiscounted` to the maker's wallet. The only bound is the
 maker-signed `minAssetsRequired`, which may be 0
-([ExactlyModules.sol:318–330](packages/modules/lending/exactly/src/ExactlyModules.sol#L318)).
+([ExactlyModules.sol:328–340](packages/modules/lending/exactly/src/ExactlyModules.sol#L328)).
 The fixed rate behind the discount is live utilisation, which a filler can raise in
 the same block by borrowing first. The lens now flags a zero floor
-([ExactlyModules.sol:383–398](packages/modules/lending/exactly/src/ExactlyModules.sol#L383)).
+([ExactlyModules.sol:393–408](packages/modules/lending/exactly/src/ExactlyModules.sol#L393)).
 
 **Why this is questionable:** the same file **refuses** a signed zero on the
-repay-at-maturity bound (`ZeroMaxAssets`, [ExactlyModules.sol:254](packages/modules/lending/exactly/src/ExactlyModules.sol#L254)).
+repay-at-maturity bound (`ZeroMaxAssets`, [ExactlyModules.sol:264](packages/modules/lending/exactly/src/ExactlyModules.sol#L264)).
 The withdraw side carries the larger risk, because a filler can widen the discount,
 yet it relies on an off-chain lens warning. Uniswap routers allow
 `amountOutMinimum = 0`, but that is the caller protecting themselves; here a third
@@ -469,7 +469,7 @@ that the revert ⇔ `takeFloored == false`) and the Optimism fork suite
 ### B16. Exactly repay on an already-closed position succeeds as a no-op — R/C
 
 `if (principal + fee == 0 || maxAssets == 0) return;`
-([ExactlyModules.sol:259](packages/modules/lending/exactly/src/ExactlyModules.sol#L259)).
+([ExactlyModules.sol:269](packages/modules/lending/exactly/src/ExactlyModules.sol#L269)).
 Nothing is pulled, and the face stays with the maker. The other repay modules clamp
 to `min(amount, debt)` (Euler, Liquity, Exactly floating), which is also a no-op at
 zero debt. Aave reverts on zero debt, but within an order that would wedge the tail.
@@ -522,8 +522,8 @@ if anyone. Set `amountOutOffset` (typed callback) so routes deliver exactly.
 ([guard.ts:31–42](packages/beta-filler/src/guard.ts#L31)). A same-data speed-up may
 have filled under another hash, so keeping the charge errs on the safe side. The
 cost is under-use of the hot wallet for at most an hour.
-**Recommendation:** none. Task 21 (a mined tx resolved as "replaced" on a flaky RPC)
-is the open related issue and matters more.
+**Recommendation:** none. The related issue, task 21 (a mined tx resolved as "replaced"
+on a flaky RPC), is fixed.
 
 ### C22. 5 bps haircut on $1/$1 pairs and `MIN_PROFIT_RBTC = 0` — R/D
 

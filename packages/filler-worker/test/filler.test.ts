@@ -127,6 +127,24 @@ describe("the tick state machine", () => {
     expect((await fills(stub))[0]).toMatchObject({ status: "dropped" });
   });
 
+  it("our own mined tx behind a rate-limited receipt read stays pending, then is logged as filled", async () => {
+    const stub = freshFiller();
+    seedBook(1);
+    await tick(stub);
+    world.mined = 1; // our tx took the nonce
+    world.known = false; // a lagging backend does not know it
+    world.receiptError = "HTTP request failed. Status: 429";
+    world.offset = 61_000;
+    await tick(stub);
+    expect((await status(stub)).pending).not.toBeNull();
+    expect((await fills(stub))[0]).not.toMatchObject({ status: "dropped" });
+    world.receiptError = undefined;
+    world.receipt = "success";
+    expect((await tick(stub)).resolution?.status).toBe("success");
+    expect((await fills(stub))[0]).toMatchObject({ status: "filled", gas_used: "280000" });
+    expect(world.sent).toHaveLength(1);
+  });
+
   it("alarms re-arm faster while a tx is pending", async () => {
     const stub = freshFiller();
     seedBook(1);

@@ -3,7 +3,7 @@
  * pending record now carries the signed raw tx; a tx the node DEFINITELY does not know
  * is re-broadcast verbatim (same nonce, same hash); an RPC error is never read as a drop.
  */
-import { HttpRequestError, keccak256, parseTransaction, TransactionNotFoundError, type Hex } from "viem";
+import { createPublicClient, custom, HttpRequestError, keccak256, parseTransaction, RpcRequestError, TimeoutError, TransactionNotFoundError, TransactionReceiptNotFoundError, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 import { describe, expect, it } from "vitest";
 
@@ -42,6 +42,8 @@ function node() {
     status: "success" as "success" | "reverted",
     /** The next N receipt reads miss even for a mined tx (it mines between two reads). */
     receiptMisses: 0,
+    /** getTransactionReceipt fails with an RPC error (not a "not found"). */
+    receiptError: undefined as Error | undefined,
     /** getTransactionCount fails with an RPC error. */
     countError: undefined as Error | undefined,
   };
@@ -68,7 +70,8 @@ function node() {
       return { hash };
     },
     getTransactionReceipt: async ({ hash }: { hash: Hex }) => {
-      if (!n.mined.has(hash) || n.receiptMisses-- > 0) throw new Error("Transaction receipt could not be found");
+      if (n.receiptError) throw n.receiptError;
+      if (!n.mined.has(hash) || n.receiptMisses-- > 0) throw new TransactionReceiptNotFoundError({ hash });
       return { status: n.status, gasUsed: 100_000n, effectiveGasPrice: 1n };
     },
   };
@@ -202,6 +205,91 @@ describe("M3: only a definite TransactionNotFoundError means 'not known'", () =>
   });
 });
 
+describe("task 22: a send error undoes the charges only on a definite rejection", () => {
+  /** The error viem's client throws when the node answers eth_sendRawTransaction with `error`. */
+  const sendError = async (error: Error): Promise<Error> => {
+    const pub = createPublicClient({ transport: custom({ request: async () => { throw error; } }) });
+    return pub.sendRawTransaction({ serializedTransaction: "0x00" }).then(() => { throw new Error("unreachable"); }, (e: Error) => e);
+  };
+  const rpcError = (code: number, message: string) => sendError(new RpcRequestError({ url: "http://rpc.invalid", body: {}, error: { code, message } }));
+  /** A node whose send throws `err`, having relayed the tx or not; lookups say "not found". */
+  const failing = (err: Error) => {
+    const { n, chain } = node();
+    (chain as unknown as { pub: Record<string, unknown> }).pub.sendRawTransaction = async ({ serializedTransaction }: { serializedTransaction: Hex }) => {
+      n.sends.push(serializedTransaction);
+      throw err;
+    };
+    return { n, chain };
+  };
+
+  it("a timeout after relaying, the lookup says not found, the tx mines → charged once, success, no second tx", async () => {
+    const { n, chain } = failing(await sendError(new TimeoutError({ url: "http://rpc.invalid", body: {} })));
+    const { g, b } = withBudget();
+    expect((await send(chain, g, 0, 400n)).kind).toBe("sent");
+    const hash = g.pending!.hash;
+    expect(g.gas.remaining(GAS, 0)).toBe(policy().hourlyWei - 100_000n);
+    expect(b.remaining(TOKEN, 0)).toBe(600n);
+    // The next tick cannot sign another tx at the same nonce.
+    expect(await send(chain, g, 1_000, 400n)).toMatchObject({ kind: "refused", reason: expect.stringMatching(/still pending/) });
+    n.mined.add(hash);
+    expect(await resolvePending(chain, g, 30_000)).toMatchObject({ status: "success", pending: { hash }, gasCostWei: 100_000n });
+    expect(g.pending).toBeUndefined();
+    expect(n.sends).toHaveLength(1);
+    expect(g.gas.remaining(GAS, 30_000)).toBe(policy().hourlyWei - 100_000n);
+    expect(b.remaining(TOKEN, 30_000)).toBe(600n);
+  });
+
+  for (const [what, err] of [
+    ["HTTP 503", () => sendError(new HttpRequestError({ url: "http://rpc.invalid", status: 503, details: "Service Unavailable" }))],
+    ["HTTP 429", () => sendError(new HttpRequestError({ url: "http://rpc.invalid", status: 429, details: "Too Many Requests" }))],
+    ["an internal error", () => rpcError(-32603, "Internal server error")],
+    ["RSKj's same-hash answer (code -32010, like its rejections)", () => rpcError(-32010, "pending transaction with same hash already exists")],
+    ["geth's already known", () => rpcError(-32000, "already known")],
+  ] as const) {
+    it(`${what} + not found: stays pending and charged`, async () => {
+      const { chain } = failing(await err());
+      const { g, b } = withBudget();
+      expect((await send(chain, g, 0, 400n)).kind).toBe("sent");
+      expect(g.pending).toBeDefined();
+      expect(g.gas.remaining(GAS, 0)).toBe(policy().hourlyWei - 100_000n);
+      expect(b.remaining(TOKEN, 0)).toBe(600n);
+    });
+  }
+
+  for (const [code, message] of [
+    [-32010, "transaction nonce too low"],
+    [-32010, "transaction nonce too high"],
+    [-32010, "insufficient funds"],
+    [-32010, "insufficient funds to pay for pending and new transactions"],
+    [-32010, "the sender account doesn't exist"],
+    [-32010, "transaction's gas price lower than block's minimum"],
+    [-32010, "gas price not enough to bump transaction"],
+    [-32010, "transaction's gas limit of 9000000 is higher than the block's gas limit of 6800000"],
+    [-32010, "transaction's basic cost is above the gas limit"],
+    [-32602, "Invalid transaction signature"],
+    [-32602, "Invalid chainId: 31"],
+    [-32003, "Insufficient funds for gas * price + value"],
+  ] as const) {
+    it(`rejected (${code} "${message}") + not found: charges, reservation and record undone`, async () => {
+      const { chain } = failing(await rpcError(code, message));
+      const { g, b } = withBudget();
+      expect(await send(chain, g, 0, 400n)).toMatchObject({ kind: "failed" });
+      expect(g.pending).toBeUndefined();
+      expect(g.gas.remaining(GAS, 0)).toBe(policy().hourlyWei);
+      expect(b.remaining(TOKEN, 0)).toBe(1_000n);
+    });
+  }
+
+  it("a rejection of a tx the node knows (another endpoint accepted it) stays pending", async () => {
+    const { n, chain } = failing(await rpcError(-32010, "transaction nonce too low"));
+    (chain as unknown as { pub: Record<string, unknown> }).pub.getTransaction = async ({ hash }: { hash: Hex }) => ({ hash });
+    const g = new Guard(policy());
+    expect((await send(chain, g, 0)).kind).toBe("sent");
+    expect(g.pending).toBeDefined();
+    expect(n.sends).toHaveLength(1);
+  });
+});
+
 describe("M3: the 'untracked tx in flight' refusal streak is tracked for the alert", () => {
   it("since = the first refusal of the streak, lastAt = the latest; a send that passes the check clears it", async () => {
     const { n, chain } = node();
@@ -304,6 +392,53 @@ describe("review 2026-10-05 §6: a nonce taken by another tx resolves at once", 
     g.setPending({ ...g.pending!, nonce: -1 });
     expect((await resolvePending(chain, g, REBROADCAST.afterMs + 30_000))?.status).toBe("waiting");
     expect(g.pending).toBeDefined();
+  });
+});
+
+describe("task 21: a mined nonce past ours is 'replaced' only on a definite not-found", () => {
+  for (const [what, err] of [
+    ["a timeout", new Error("The request took too long to respond.")],
+    ["an HTTP 429", new HttpRequestError({ url: "http://rpc.invalid", status: 429, details: "Too Many Requests" })],
+    ["a 5xx", new HttpRequestError({ url: "http://rpc.invalid", status: 503 })],
+  ] as const) {
+    it(`${what} on the receipt reads: stays pending (also past 15 min), then the receipt settles it`, async () => {
+      const { n, chain } = node();
+      const g = new Guard(policy());
+      await send(chain, g, 0);
+      n.mined.add(g.pending!.hash); // our own tx took the nonce
+      n.known.clear(); // a lagging backend answers getTransaction: not found
+      n.receiptError = err;
+      for (const t of [REBROADCAST.afterMs, BACKOFF.pendingDropMs, BACKOFF.pendingDropMs * 3]) {
+        const r = await resolvePending(chain, g, t);
+        expect(r?.status === "waiting" || r?.status === "timeout").toBe(true);
+        expect(r?.rebroadcast).toBeUndefined();
+      }
+      expect(g.pending).toBeDefined();
+      expect(g.entry(ORDER)).toBeUndefined(); // no drop backoff
+      expect(n.sends).toHaveLength(1);
+      n.receiptError = undefined;
+      expect(await resolvePending(chain, g, BACKOFF.pendingDropMs * 3 + 1)).toMatchObject({ status: "success", gasCostWei: 100_000n });
+      expect(g.pending).toBeUndefined();
+    });
+  }
+
+  it("no receipt, but the tx lookup fails or still finds the tx: stays pending; a late revert is a strike", async () => {
+    const { n, chain } = node();
+    const g = new Guard(policy());
+    await send(chain, g, 0);
+    n.mined.add(g.pending!.hash);
+    n.status = "reverted";
+    n.receiptMisses = 4; // two reads per overdue check
+    n.lookupError = new HttpRequestError({ url: "http://rpc.invalid", status: 429 });
+    const first = await resolvePending(chain, g, REBROADCAST.afterMs);
+    expect(first?.replaced).toBeUndefined();
+    expect(g.pending).toBeDefined();
+    n.lookupError = undefined; // now the node says it knows the tx
+    const second = await resolvePending(chain, g, REBROADCAST.afterMs + 1_000);
+    expect(second?.replaced).toBeUndefined();
+    expect(g.pending).toBeDefined();
+    expect((await resolvePending(chain, g, REBROADCAST.afterMs + 2_000))?.status).toBe("reverted");
+    expect(g.entry(ORDER)?.strikes).toBe(1);
   });
 });
 

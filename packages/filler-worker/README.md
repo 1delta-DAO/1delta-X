@@ -33,10 +33,12 @@ One `FillerDO` instance (`idFromName("filler")`). Each alarm runs one tick of th
      still settles the gas charge to its real cost, so a fills row's `gas_used` and
      `gas_cost_wei` always come from the same receipt; a late revert is a strike but
      does not release the reservation.
-   - **Nonce taken by another tx** — no receipt, and the account's *mined* nonce is past
-     the tx's own (one extra `eth_getTransactionCount`, only once the tx is ≥ 60 s past
-     its last broadcast): it can never mine, so it is dropped at once (no re-broadcasts,
-     no 15 min wait). This is what a hand-replaced tx looks like.
+   - **Nonce taken by another tx** — the account's *mined* nonce is past the tx's own (one
+     extra `eth_getTransactionCount`, only once the tx is ≥ 60 s past its last
+     broadcast), and the node definitely has neither a receipt nor the tx: it can never
+     mine, so it is dropped at once (no re-broadcasts, no 15 min wait). This is what a
+     hand-replaced tx looks like. If either read fails (429, timeout, 5xx) or the node
+     still knows the tx, it may be our own, mined: it stays pending.
    - **Unknown to the node** — a definite `TransactionNotFoundError`, never an RPC
      error, timeout or 429 — **60 s after its last broadcast:** the recorded signed bytes
      are **re-broadcast** (same nonce, same hash, so it is idempotent), at most 5 times,
@@ -106,9 +108,11 @@ One `FillerDO` instance (`idFromName("filler")`). Each alarm runs one tick of th
    and **commit the state before the broadcast**. A crash between the two cannot lose
    track of a tx that may be in the mempool, and a lost broadcast can be repeated
    verbatim.
-4. Send the raw bytes. If the node refuses them and *definitely* does not know the hash
-   (`TransactionNotFoundError`), the charges and the pending record are undone; if the
-   check itself fails (an RPC error), the tx stays pending and step 1 sorts it out.
+4. Send the raw bytes. If the node definitely rejects them (nonce too low, insufficient
+   funds, an invalid tx) and does not know the hash (`TransactionNotFoundError`), the
+   charges and the pending record are undone. After any other send error (a timeout, a
+   5xx), or when that check itself fails, the tx may still mine: it stays pending and
+   charged until a later tick settles, re-broadcasts or drops it.
 
 ### Per-tick bounds
 
@@ -603,7 +607,8 @@ the run proves the gates and the shapes, not production inclusion latency.
   the mempool, still known to the node, blocks every send until it mines. You get an
   alert after 10 min. Nothing speeds it up (no gas-price bump); replace it by hand (same
   nonce) if needed — the filler notices the replacement at its next overdue check (the
-  mined nonce passed its own) and resolves the tx as dropped.
+  mined nonce passed its own and the node no longer knows the tx) and resolves the tx as
+  dropped.
 - **A tx the node lost** is re-broadcast verbatim (≥ 60 s after its last broadcast, ≤ 5
   times); one that stays unknown is dropped by the CLI's 15-minute rule. Only a definite
   "not found" counts: while the RPC cannot answer, the tx stays pending.

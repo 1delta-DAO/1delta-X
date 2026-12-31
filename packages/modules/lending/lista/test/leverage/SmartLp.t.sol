@@ -289,11 +289,12 @@ contract ListaSmartLpTest is ListaModulesBase {
         assertEq(smartTaker.proceedsAsset(nativeIdx), 0xEeeeeEeeeEeEeeEeEeEeeEEEeeeeEeeeeeeeEEeE, "native sentinel");
     }
 
-    /// @dev {ITakeFloor}: the LP→coin floor must cover `legsIn[0].start`, in the coin.
+    /// @dev {ITakeFloor}: the LP→coin floor must cover the leg's `start`, in the coin.
     function test_smartTaker_takeFloored_bridgesLpToCoin() public view {
         uint256 lp = 1e18;
         uint256 floor = lp * MIN_OUT_RATE / 1e18; // 0.85 slisBNB
         bytes memory data = _smartWithdrawData();
+        assertEq(smartTaker.proceedsFloor(lp, data), floor, "coin units, not LP");
         assertTrue(smartTaker.takeFloored(lp, SLISBNB, floor, data), "floor == leg");
         assertTrue(smartTaker.takeFloored(lp, SLISBNB, floor - 1, data), "floor above leg");
         assertFalse(smartTaker.takeFloored(lp, SLISBNB, floor + 1, data), "floor below leg: wallet draw");

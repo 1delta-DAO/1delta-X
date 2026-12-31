@@ -636,7 +636,8 @@ burning a transaction.
 | `test_presend_boundedByOutstanding` | a mid-schedule pre-send on a balanced match hands the solver nothing |
 | `test_donatedBalance_untouched` | S4/S5 against a pre-seeded pool |
 | `test_deferredInvariant_restoredByLaterOrder` | the deferred check itself — an invariant restored by a later order passes |
-| `test_settleItem_reverts` / `test_duplicateInput_reverts` / `test_lengthMismatch_reverts` | shape and arity guards |
+| `test_duplicateInput_reverts` / `test_lengthMismatch_reverts` | shape and arity guards |
+| `test_settleItem_admittedAtOpen` | a `SETTLE` item is admitted since task 31 (2026-10-14; it was refused before); the full fill is `test_settleItem_zeroCapital_eitherPosition` in `MatchSettleDeliveryFunded.t.sol` |
 | `test_spotFundsLeverage_zeroSolverCapital` | parity: the old `batchSettleItems` headline as a schedule |
 
 **Stateful walk** — `packages/core/test/invariants/StateHandler.sol:doMatchSettle`

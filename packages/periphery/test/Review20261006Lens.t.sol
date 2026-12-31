@@ -184,16 +184,76 @@ contract Review20261006LensTest is MockSettlementBase {
         _assertOk(_canonical(_listaOrder(5, 0, 1.05e18)), "above the leg");
     }
 
-    /// The coin the provider pays is not `legsIn[0].token`: with no leg in that coin
-    /// the stranded-proceeds preflight (now running for this module) names it; with
-    /// the coin on a LATER leg the floor rule names it (the floor bridges leg 0).
+    /// The coin the provider pays is on no input leg: the stranded-proceeds preflight
+    /// (now running for this module) names it.
     function test_lista_coinMismatch_flagged() public view {
         _assertFlag(_listaOrder(6, 1, 1.05e18), "item delivers a token no input leg can consume");
+    }
 
-        Order memory o = _listaOrder(7, 1, 1.05e18);
+    // ═══════════ task 18: the floor is held to the leg it funds, summed over its items ═══════════
+
+    /// tA (IN_, from the wallet) on leg 0 and `cStart` of tC on leg 1, which one Lista
+    /// withdraw of coin 1 funds at `rate`.
+    function _listaLaterLeg(uint256 nonce, uint256 cStart, uint256 rate) internal view returns (Order memory o) {
+        o = _canonical(_listaOrder(nonce, 1, rate));
         LegIn[] memory legs = new LegIn[](2);
         legs[0] = LegIn(address(tA), IN_, 0);
-        legs[1] = LegIn(address(tC), 1, 0);
+        legs[1] = LegIn(address(tC), cStart, 0);
+        o.legsIn = PackedEncode.legsIn(legs);
+    }
+
+    function _take(address module, uint256 amount, address to, bytes memory data) internal pure returns (Item memory) {
+        return Item({op: ItemOp.TAKE, module: module, amount: amount, recipient: to, data: data});
+    }
+
+    /// SELL IN_ tA for tB, the tA funded by the two items.
+    function _twoItems(uint256 nonce, Item memory a, Item memory b) internal view returns (Order memory o) {
+        o = _canonical(_plainOrder(nonce, address(tA), address(tB), IN_, OUT_));
+        Item[] memory its = new Item[](2);
+        its[0] = a;
+        its[1] = b;
+        o.items = PackedEncode.items(its);
+    }
+
+    function _lista(uint256 lp, uint256 rate) internal view returns (Item memory) {
+        return _take(address(listaTaker), lp, address(0), _listaData(0, rate));
+    }
+
+    /// The coin on `legsIn[1]`: judged against that leg's `start`, not leg 0's.
+    function test_lista_coinOnLaterLeg_judgedAgainstThatLeg() public view {
+        _assertOk(_listaLaterLeg(60, 1, 1.05e18), "far above its leg");
+        _assertOk(_listaLaterLeg(61, LP * 2, 2e18), "at its leg, which is larger than leg 0");
+        _assertFlag(_listaLaterLeg(62, LP * 2, 2e18 - 1), FLOOR_WHY);
+    }
+
+    /// Two items on one leg: the sum of the floors has to reach it, at any split.
+    function test_lista_twoItemsOneLeg_floorsSummed() public view {
+        _assertOk(_twoItems(63, _lista(LP / 2, 1e18), _lista(LP / 2, 1e18)), "two halves");
+        _assertOk(_twoItems(64, _lista(LP / 2, 0.8e18), _lista(LP / 2, 1.2e18)), "uneven rates, same sum");
+        _assertFlag(_twoItems(65, _lista(LP / 2, 1e18), _lista(LP / 2, 0.9e18)), FLOOR_WHY);
+        _assertFlag(_twoItems(66, _lista(LP / 2 - 1, 1e18), _lista(LP / 2, 1e18)), FLOOR_WHY);
+    }
+
+    /// An item that covers the leg does not hide a rate that reverts every fill.
+    function test_lista_overflowingRate_flaggedBesideACoveringItem() public view {
+        _assertFlag(_twoItems(67, _lista(LP, 1e18), _lista(LP, type(uint256).max)), FLOOR_WHY);
+    }
+
+    /// Next to other modules: one that names the leg's token is credited its `amount`;
+    /// one that names another token, or is paid to the maker, is credited nothing; one
+    /// that names no asset leaves the coverage unknown, which passes.
+    function test_lista_besideOtherModules() public {
+        address inA = address(new ProceedsOnlyTake1006(address(tA)));
+        Item memory half = _lista(LP / 2, 1e18);
+        _assertOk(_twoItems(68, half, _take(inA, IN_ / 2, address(0), "")), "exact item funds the rest");
+        _assertFlag(_twoItems(69, half, _take(inA, IN_ / 2 - 1, address(0), "")), FLOOR_WHY);
+        _assertFlag(_twoItems(70, half, _take(inA, IN_ / 2, maker, "")), FLOOR_WHY);
+        _assertOk(_twoItems(71, half, _take(address(0xdead), 1, address(0), "")), "silent module");
+
+        Order memory o = _twoItems(72, half, _take(address(new ProceedsOnlyTake1006(address(tC))), IN_, address(0), ""));
+        LegIn[] memory legs = new LegIn[](2);
+        legs[0] = LegIn(address(tA), IN_, 0);
+        legs[1] = LegIn(address(tC), IN_, 0);
         o.legsIn = PackedEncode.legsIn(legs);
         _assertFlag(o, FLOOR_WHY);
     }

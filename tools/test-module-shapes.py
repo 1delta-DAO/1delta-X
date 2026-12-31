@@ -322,6 +322,121 @@ case(
     {"packages/m/src/Ok.sol": _LADDER.replace("%BORROW_BOUND%", "if (received < amount) revert Short(received, amount);")},
     False,
 )
+# Task 19, hole 1 — a pre-call liquidity check compares `amount` to something that was
+# never delivered; only a comparison against the measured delta is the bound.
+case(
+    "T19 a pre-call liquidity check is not the bound",
+    {"packages/m/src/Bad.sol": _LADDER.replace("%BORROW_BOUND%", "").replace(
+        "IV(v).borrowBehalf(onBehalfOf, amount);",
+        "uint256 cash = IV(v).getCash();\n"
+        "            if (cash < amount) revert Illiquid(cash, amount);\n"
+        "            IV(v).borrowBehalf(onBehalfOf, amount);",
+    )},
+    True,
+    "op branch `Borrow`",
+)
+case(
+    "T19 a bound on the delta summed over module and maker passes",
+    {"packages/m/src/Ok.sol": _LADDER.replace(
+        "%BORROW_BOUND%",
+        "uint256 gotMaker = IERC20(t).balanceOf(onBehalfOf) - makerBefore;\n"
+        "            if (received + gotMaker < amount) revert Short(received, amount);",
+    )},
+    False,
+)
+# Hole 2 — the ladder spelled through an enum cast, and the early-return ladder whose
+# tail belongs only to the ops that did not return.
+_CAST_LADDER = _LADDER.replace("op == uint8(Op.Borrow)", "Op(op) == Op.Borrow").replace(
+    "op == uint8(Op.Withdraw)", "Op(op) == Op.Withdraw"
+)
+case(
+    "T19 `Op(op) == Op.X` ladder is split",
+    {"packages/m/src/Bad.sol": _CAST_LADDER.replace("%BORROW_BOUND%", "")},
+    True,
+    "op branch `Borrow`",
+)
+case(
+    "T19 `Op(op) == Op.X` ladder with every branch bounded passes",
+    {"packages/m/src/Ok.sol": _CAST_LADDER.replace("%BORROW_BOUND%", "FullFillGuard.requireDelivered(received, amount);")},
+    False,
+)
+_EARLY_RETURN = """
+contract XTakerModule {
+    enum Op { Borrow, Withdraw }
+    function takeOnBehalf(address onBehalfOf, uint256 amount, address receiver, bytes calldata data) external {
+        if (msg.sender != address(permit3)) revert OnlyPermit3();
+        (uint8 op, address v, address t) = abi.decode(data, (uint8, address, address));
+        if (op > uint8(Op.Withdraw)) revert BadOp(op);
+        uint256 balBefore = IERC20(t).balanceOf(address(this));
+        if (op == uint8(Op.Borrow)) {
+            IV(v).borrowBehalf(onBehalfOf, amount);
+            uint256 received = IERC20(t).balanceOf(address(this)) - balBefore;
+            %BORROW_BOUND%
+            t.safeTransfer(receiver, received < amount ? received : amount);
+            return;
+        }
+        IV(v).redeemUnderlyingBehalf(onBehalfOf, amount);
+        uint256 got = IERC20(t).balanceOf(address(this)) - balBefore;
+        %TAIL_BOUND%
+        t.safeTransfer(receiver, got < amount ? got : amount);
+    }
+}"""
+_BORROW_BOUND = "FullFillGuard.requireDelivered(received, amount);"
+_TAIL_BOUND = "FullFillGuard.requireDelivered(got, amount);"
+case(
+    "T19 the code after an early return does not cover the returning branch",
+    {"packages/m/src/Bad.sol": _EARLY_RETURN.replace("%BORROW_BOUND%", "").replace("%TAIL_BOUND%", _TAIL_BOUND)},
+    True,
+    "op branch `Borrow`",
+)
+case(
+    "T19 the returning branch does not cover the code after it",
+    {"packages/m/src/Bad.sol": _EARLY_RETURN.replace("%BORROW_BOUND%", _BORROW_BOUND).replace("%TAIL_BOUND%", "")},
+    True,
+    "op branch `else`",
+)
+case(
+    "T19 early-return ladder bounded on both paths passes",
+    {"packages/m/src/Ok.sol": _EARLY_RETURN.replace("%BORROW_BOUND%", _BORROW_BOUND).replace("%TAIL_BOUND%", _TAIL_BOUND)},
+    False,
+)
+# Hole 3 — the same forward with the ternary reversed and through `IERC20.transfer`,
+# and the native path, where the measured asset is not the forwarded token.
+_FORWARD = "t.safeTransfer(receiver, received < amount ? received : amount);\n        } else if"
+for _name, _transfer in {
+    "`IERC20(t).transfer` + reversed ternary": "IERC20(t).transfer(receiver, received > amount ? amount : received);",
+    "`IERC20(t).transfer` + amount-first ternary": "IERC20(t).transfer(receiver, amount < received ? amount : received);",
+}.items():
+    assert _FORWARD in _LADDER
+    _SRC = _LADDER.replace(_FORWARD, _transfer + "\n        } else if")
+    case(
+        f"T19 {_name} is a forward",
+        {"packages/m/src/Bad.sol": _SRC.replace("%BORROW_BOUND%", "")},
+        True,
+        "op branch `Borrow`",
+    )
+    case(
+        f"T19 {_name}, bounded, passes",
+        {"packages/m/src/Ok.sol": _SRC.replace("%BORROW_BOUND%", _BORROW_BOUND)},
+        False,
+    )
+case(
+    "T19 native delta forwarded as the wrapped token with a reversed ternary is a forward",
+    {"packages/m/src/Bad.sol": """
+contract XNativeTakerModule {
+    function takeOnBehalf(address onBehalfOf, uint256 amount, address receiver, bytes calldata data) external {
+        if (msg.sender != address(permit3)) revert OnlyPermit3();
+        (address v) = abi.decode(data, (address));
+        uint256 ethBefore = address(this).balance;
+        IV(v).redeemBehalf(onBehalfOf, amount);
+        uint256 received = address(this).balance - ethBefore;
+        weth.deposit{value: received}();
+        SafeTransferLib.safeTransfer(address(weth), receiver, received > amount ? amount : received);
+    }
+}"""},
+    True,
+    "op branch `takeOnBehalf`",
+)
 # A single-op module on a venue verified exact-or-revert passes by its allow-list
 # row; the identical body under a name with no row fires.
 _SINGLE = """

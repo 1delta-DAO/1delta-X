@@ -311,6 +311,11 @@ the state store (`STATE_FILE` for the CLI, Durable Object storage for the Worker
   - **every sent tx is pending** until a later tick reads its receipt. It is charged
     conservatively at send time: gas at the full **limit**, plus the inventory outflow or
     one route fill. Nothing else is sent while it is outstanding.
+  - **The send itself fails:** only a definite rejection by the node (nonce too low,
+    insufficient funds, gas price below the minimum, an invalid tx) of a tx it does not
+    know undoes the charges and the pending record. After any other error (a timeout, a
+    429 / 5xx, an unrecognised message) the tx may have been relayed: it stays pending
+    and charged, and the rules below resolve it.
   - **Receipt before `RECEIPT_TIMEOUT_MS`** (default 120 s): the gas charge becomes the
     receipt's real cost. A revert releases the outflow / fill reservation and is a
     strike; success clears the order.
@@ -322,10 +327,12 @@ the state store (`STATE_FILE` for the CLI, Durable Object storage for the Worker
     `TransactionNotFoundError`): the recorded signed bytes are **re-broadcast** — same
     nonce, same hash — at most 5 times, ≥ 60 s apart. An RPC error, timeout or 429 on
     the check is no evidence either way and changes nothing.
-  - **The nonce was mined by another tx** (the account's mined nonce passed the tx's own
-    and it has no receipt — e.g. it was replaced by hand): dropped at the first overdue
-    check (≥ 60 s after its last broadcast), not re-broadcast. Short backoff; the
-    charges stay (a same-data speed-up may have filled the order under another hash).
+  - **The nonce was mined by another tx** (the account's mined nonce passed the tx's own,
+    and the node definitely has neither a receipt nor the tx — e.g. it was replaced by
+    hand): dropped at the first overdue check (≥ 60 s after its last broadcast), not
+    re-broadcast. Short backoff; the charges stay (a same-data speed-up may have filled
+    the order under another hash). If either read fails (429, timeout, 5xx) or the node
+    still knows the tx, it may be our own, mined: it stays pending.
   - **Definitely unknown to the node 15 min after the send:** dropped. Short backoff;
     the gas and the outflow / fill reservation stay charged for the hour.
   - **Pending nonce ahead of the mined nonce** (a tx we do not track is in flight):

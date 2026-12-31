@@ -9,7 +9,7 @@ is done only after the [fill-path launch gate](../docs/fill-path-launch-gate.md)
 a real ticket, placed the way the app places it by default, filled through that path on
 mainnet. A merge or a deploy alone is not done.
 
-## Done (2026-10-06)
+## Done
 
 | # | task | kind | status |
 | --- | --- | --- | --- |
@@ -28,6 +28,11 @@ mainnet. A merge or a deploy alone is not done.
 | 13 | ~~[module library liveness notes](done/13-module-lib-liveness-notes.md)~~ | lib / lens / docs | done 2026-10-06 |
 | 14 | ~~[shapes checker: rule 9 per branch](done/14-shapes-checker-per-branch.md)~~ | tooling | done 2026-10-06 |
 | 15 | ~~[app market orders unprofitable at the 50 bps floor](done/15-market-floor-economics.md)~~ | decision | done 2026-10-06 (fee-net ladder + 5 bps stable haircut, 0 min profit; e2e passes) |
+| 21 | ~~[filler: a mined tx can be resolved as "replaced" on a flaky RPC](done/21-filler-replaced-false-positive.md)~~ | off-chain fix | done 2026-12-31 (takes effect with the next filler-worker deploy) |
+| 22 | ~~[filler: a send error is rolled back on one immediate "not found"](done/22-filler-send-error-rollback.md)~~ | off-chain fix | done 2026-12-31 (takes effect with the next filler-worker deploy) |
+| 20 | ~~[contract docs drift (solver header, Exactly repay behaviour)](done/20-contract-docs-drift.md)~~ | docs | done 2026-12-31 |
+| 19 | ~~[shapes checker: rule 9 can be satisfied by accident](done/19-shapes-rule9-gaps.md)~~ | tooling | done 2026-12-31 |
+| 18 | ~~[lens: the `ITakeFloor` check rejects valid multi-leg and multi-item orders](done/18-lens-takefloored-leg-selection.md)~~ | module + lens | done 2026-12-31 (live with the next lens deploy) |
 
 
 ## Open — smart contracts
@@ -38,9 +43,6 @@ Solver items need a solver redeploy; the lens item a lens redeploy. Settlement i
 | --- | --- | --- | --- |
 | 16 | [Solver: the live `amountOutOffset` patch writes `pricedOut[0]`, not the anchor output leg](16-solver-live-patch-anchor-leg.md) | contract | low |
 | 17 | [Solver: `executeItemFill` silently ignores `minBumpBps` and `amountOutOffset`](17-solver-itemfill-ignored-fields.md) | contract | low |
-| 18 | [Lens: the `ITakeFloor` check rejects valid multi-leg and multi-item orders](18-lens-takefloored-leg-selection.md) | contract | medium-low |
-| 19 | [Shapes checker: rule 9 can be satisfied by accident](19-shapes-rule9-gaps.md) | contract (tooling) | low |
-| 20 | [Contract docs drift (solver header, Exactly repay behaviour)](20-contract-docs-drift.md) | contract (docs) | info |
 | 34 | [Redeem solver v2: one treasury (the EOA), permit in the fill, redemption decoupled from the maker's token, batch redemption](34-redeem-solver-v2.md) | contract (new deploy) + filler | high (design, awaiting decisions) |
 | 32 | [Beta improvements: redemption-backed USDRIF fills (deploy `RootstockInventorySolver` + filler `redeem` strategy + tx export), RBTC/WRBTC without extra blocks or prompts (pay and receive on every path), open gaps from earlier reviews](32-beta-improvements.md) | contract (deploy) + filler + app + reporting | high (part 1), medium–low (rest) |
 | 33 | [Gasless on-chain cancel: `cancelOrdersWithSig` (audited deployment only). Contract, SDK and book library done on branch `cancel-with-sig`; workers, filler and app open](33-cancel-with-sig.md) | contract (core) + SDK + relay + book + app | feature |
@@ -51,8 +53,6 @@ No contract change; none waits on a deploy.
 
 | # | task | layer | severity |
 | --- | --- | --- | --- |
-| 21 | [Filler: a mined tx can be resolved as "replaced" on a flaky RPC](21-filler-replaced-false-positive.md) | backend | medium |
-| 22 | [Filler: a send error is rolled back on one immediate "not found"](22-filler-send-error-rollback.md) | backend | low |
 | 23 | [Book: per-IP rate limit keys on the full IPv6 address](23-book-ipv6-ratelimit.md) | backend | medium |
 | 24 | [Book: permit announces stay Fillable after the permit deadline](24-book-permit-deadline-staleness.md) | backend | medium |
 | 25 | [Book + filler: truncate-then-redact can leak a partial RPC key](25-redact-before-truncate.md) | backend | low |

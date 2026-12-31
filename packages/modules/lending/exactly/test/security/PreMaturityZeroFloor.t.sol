@@ -92,6 +92,17 @@ contract ExactlyPreMaturityZeroFloorTest is Test {
         assertEq(market.calls(), 1);
     }
 
+    /// @dev What the lens credits to an input leg: the signed floor while the venue pays
+    ///      a discount, the face once it does not — and never more than the face.
+    function test_proceedsFloor_isTheSignedFloorUntilMaturity() public {
+        vm.warp(MATURITY - 1);
+        assertEq(module.proceedsFloor(AMOUNT, _data(AMOUNT - 1)), AMOUNT - 1, "signed floor");
+        assertEq(module.proceedsFloor(AMOUNT, _data(0)), 0, "no floor");
+        assertEq(module.proceedsFloor(AMOUNT, _data(AMOUNT + 1)), AMOUNT, "capped at the face");
+        vm.warp(MATURITY);
+        assertEq(module.proceedsFloor(AMOUNT, _data(0)), AMOUNT, "face at maturity");
+    }
+
     /// @dev The revert and the lens view are the same predicate, at every time and floor.
     function testFuzz_revertMatchesTakeFloored(uint32 offset, bool before, uint256 minAssets) public {
         minAssets = bound(minAssets, 0, 3);

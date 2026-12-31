@@ -1,6 +1,6 @@
 import { env } from "cloudflare:test";
 import { AGGREGATOR_FILL_SOLVER_ABI, hashOrderStruct, orderToJson, OrderSide, type Order } from "@1delta-x/sdk";
-import { decodeFunctionData, encodeFunctionResult, keccak256, parseTransaction, TransactionNotFoundError, zeroAddress, type Address, type Hex } from "viem";
+import { decodeFunctionData, encodeFunctionResult, keccak256, parseTransaction, TransactionNotFoundError, TransactionReceiptNotFoundError, zeroAddress, type Address, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
 
 import type { Env } from "../src/config";
@@ -36,6 +36,8 @@ export const world = {
   /** Milliseconds added to the clock the filler sees. */
   offset: 0,
   receipt: "none" as "none" | "success" | "reverted",
+  /** `getTransactionReceipt` throws this message (an RPC error, not a "not found"). */
+  receiptError: undefined as string | undefined,
   /** Whether `getTransaction` finds a sent tx (false = dropped from the mempool). */
   known: true,
   rpcDown: false,
@@ -69,6 +71,7 @@ export function resetWorld(): void {
   Object.assign(world, {
     offset: 0,
     receipt: "none",
+    receiptError: undefined,
     known: true,
     rpcDown: false,
     sent: [],
@@ -165,9 +168,10 @@ function fakeChain(account: { address: Address; signTransaction: unknown }, coun
       world.sent.push({ hash, raw: serializedTransaction, data: t.data, nonce: t.nonce!, gas: t.gas, gasPrice: t.gasPrice, type: t.type!, to: t.to });
       return hash;
     },
-    getTransactionReceipt: async () => {
+    getTransactionReceipt: async ({ hash }: { hash: Hex }) => {
       hit();
-      if (world.receipt === "none") throw new Error("Transaction receipt could not be found");
+      if (world.receiptError) throw new Error(world.receiptError);
+      if (world.receipt === "none") throw new TransactionReceiptNotFoundError({ hash });
       world.mined = world.sent.length;
       if (world.receipt === "success") {
         for (const t of world.sent) {

@@ -67,6 +67,14 @@ taker module enforces `msg.sender == permit3`; the MAKE modules enforce
   A signed `maxAssets` of 0 reverts `ZeroMaxAssets`; an EMPTY fixed position, or a
   dust slice whose scaled ceiling floors to 0, is skipped (nothing pulled) rather
   than reverted — the pre-fund twin's rule (review 2026-10-06, task 12).
+- **An already-closed fixed position does not block the order.** A "close my
+  position" order (`[repay, withdraw]`) whose debt someone else already repaid still
+  fills: the repay is skipped and the other items run, so the collateral is
+  withdrawn although this order repaid nothing. Before 2026-10-06 the pull module
+  reverted here (division by zero in Exactly). No value is lost: `ExactlyRepayModule`
+  leaves the repay funds with the maker, and `ExactlyPreFundModule` sweeps the
+  delivered funds to the maker. Only the signed `maturity` is checked; debt in another
+  maturity or in the floating pool is not repaid instead.
 - Pre-maturity fixed withdraw pays `assetsDiscounted < amount`, and the core bills
   `owed − assetsDiscounted` to the maker's WALLET; `minAssetsRequired` is the only
   cap, and the discount's rate is one a filler can raise in the same block. A signed

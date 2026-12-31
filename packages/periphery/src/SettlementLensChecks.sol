@@ -966,13 +966,14 @@ contract SettlementLensChecks {
     ///      Same gate, second question ({ITakeFloor}, review 2026-10-06 tasks 11/12):
     ///      a venue that under-delivers BY DESIGN bills the shortfall to the maker's
     ///      wallet, and only the module can say whether the floor signed in its blob
-    ///      bounds that. It answers for `legsIn[0]` at full fill; silence is skipped.
+    ///      bounds that. It answers for the leg its proceeds fund, at full fill, net of
+    ///      what the leg's other items bring ({_takeFloored}); silence is skipped.
     function _proceedsItemAt(Order calldata order, uint256 cursor)
         private
         view
         returns (bool, string memory, uint256)
     {
-        (uint256 op, address module, uint256 amount, address to, bytes calldata data, uint256 nxt) =
+        (uint256 op, address module,, address to, bytes calldata data, uint256 nxt) =
             PackedArrays.itemAt(order.items, cursor);
         // An item paid to the EXECUTOR is taken by the next callback solver (single
         // path) or the matcher's own CALL (netted path) — audit 2026-09-30
@@ -986,7 +987,7 @@ contract SettlementLensChecks {
         if (got != address(0) && !_isInputLegToken(order.legsIn, got)) {
             return (false, "item delivers a token no input leg can consume", nxt);
         }
-        if (!_takeFloored(order.legsIn, module, amount, data)) {
+        if (!_takeFloored(order, cursor, got)) {
             return (false, "item proceeds floor does not bound the wallet draw on its input leg", nxt);
         }
         // Third question, same gate (ACCEPTED-PATTERNS-REVIEW B8, 2026-10-06): a TAKE
@@ -1007,22 +1008,100 @@ contract SettlementLensChecks {
         return (true, "", nxt);
     }
 
-    /// @dev `module.takeFloored(amount, legsIn[0].token, legsIn[0].start, data)` —
+    /// @dev The {ITakeFloor} question for the item at `cursor`, which delivers `got`
+    ///      (`address(0)` = the module does not say; otherwise an input-leg token, the
+    ///      caller checked). Asked against the leg `got` funds — unique, since
+    ///      {_checkLegOverlaps} refuses duplicate input tokens — and, only when the item
+    ///      does not cover that leg alone, asked again for what the leg's OTHER items
+    ///      leave uncovered. So the SUM of the floors is what has to reach `start`.
+    ///
+    ///      An unnamed `got` still gets asked, with nothing to cover (0): a module may
+    ///      refuse its blob whatever the leg ({ExactlyTakerModule}'s zero floor), and it
+    ///      names no proceeds asset. No input leg means nothing is measured, so nothing
+    ///      can be billed — passes.
+    function _takeFloored(Order calldata order, uint256 cursor, address got) private view returns (bool) {
+        if (PackedArrays.validateFixed(order.legsIn, PackedArrays.LEG_IN_STRIDE) == 0) return true;
+        uint256 start = got == address(0) ? 0 : _legInStart(order.legsIn, got);
+        if (_askTakeFloored(order.items, cursor, got, start)) return true;
+        uint256 rest = _uncoveredByOthers(order.items, cursor, got, start);
+        return rest != start && _askTakeFloored(order.items, cursor, got, rest);
+    }
+
+    /// @dev `module.takeFloored(amount, token, need, data)` for the item at `cursor` —
     ///      best-effort, same posture as {_proceedsAsset}: a failed call or a short
-    ///      return is "unknown" and passes; only an explicit zero word fails. No input
-    ///      leg means nothing is measured, so nothing can be billed — passes; so does a
-    ///      {Proportional} leg 0, whose `start` is a marker, not an amount.
-    function _takeFloored(bytes calldata legsIn, address module, uint256 amount, bytes calldata data)
+    ///      return is "unknown" and passes; only an explicit zero word fails.
+    function _askTakeFloored(bytes calldata items, uint256 cursor, address token, uint256 need)
         private
         view
         returns (bool)
     {
-        if (PackedArrays.validateFixed(legsIn, PackedArrays.LEG_IN_STRIDE) == 0) return true;
-        (address token, uint256 start,) = PackedArrays.legIn(legsIn, 0);
-        if (Proportional.isProportional(start)) return true;
+        (, address module, uint256 amount,, bytes calldata data,) = PackedArrays.itemAt(items, cursor);
         (bool ok, bytes memory ret) =
-            module.staticcall(abi.encodeCall(ITakeFloor.takeFloored, (amount, token, start, data)));
+            module.staticcall(abi.encodeCall(ITakeFloor.takeFloored, (amount, token, need, data)));
         return !ok || ret.length < 32 || abi.decode(ret, (uint256)) != 0;
+    }
+
+    /// @dev What is left of `need` on the `token` leg once every item but the one at
+    ///      `self` has delivered its floor. Saturates at 0.
+    function _uncoveredByOthers(bytes calldata items, uint256 self, address token, uint256 need)
+        private
+        view
+        returns (uint256)
+    {
+        uint256 n = PackedArrays.validateRecords(items, PackedArrays.ITEM_HEAD);
+        uint256 cur = PackedArrays.recordsStart();
+        for (uint256 i; i < n && need != 0; i++) {
+            (uint256 floor, uint256 nxt) = cur == self ? (0, _nextItem(items, cur)) : _floorToward(items, cur, token);
+            need = need > floor ? need - floor : 0;
+            cur = nxt;
+        }
+        return need;
+    }
+
+    /// @dev Cursor of the item after the one at `cursor`.
+    function _nextItem(bytes calldata items, uint256 cursor) private pure returns (uint256 nxt) {
+        (,,,,, nxt) = PackedArrays.itemAt(items, cursor);
+    }
+
+    /// @dev The least the item at `cursor` credits to the `token` input leg at full
+    ///      fill, and the next cursor. Only a TAKE / TAKE_FOR paid to the settler is
+    ///      measured there. {ITakeFloor.proceedsFloor} when the module answers; else
+    ///      `item.amount`, which for every other module that names its proceeds asset is
+    ///      in that asset's units and exact-or-revert (shapes checker, rule 17).
+    ///
+    ///      A module that does not name its asset may well fund this leg, by an amount
+    ///      the lens cannot read: it reports the maximum, so the leg's coverage reads as
+    ///      unknown and passes, never as broken.
+    function _floorToward(bytes calldata items, uint256 cursor, address token)
+        private
+        view
+        returns (uint256 floor, uint256 nxt)
+    {
+        address module;
+        bytes calldata data;
+        {
+            uint256 op;
+            address to;
+            (op, module, floor, to, data, nxt) = PackedArrays.itemAt(items, cursor);
+            if (op != uint256(ItemOp.TAKE) && op != uint256(ItemOp.TAKE_FOR)) return (0, nxt);
+            if (to != address(0) && to != address(SETTLEMENT)) return (0, nxt);
+        }
+        address got = _proceedsAsset(module, data);
+        if (got == address(0)) return (type(uint256).max, nxt);
+        if (got != token) return (0, nxt);
+        (bool ok, bytes memory ret) = module.staticcall(abi.encodeCall(ITakeFloor.proceedsFloor, (floor, data)));
+        if (ok && ret.length >= 32) floor = abi.decode(ret, (uint256));
+    }
+
+    /// @dev `start` of the input leg denominated in `token`; 0 when there is none, or
+    ///      when it is a {Proportional} marker, which is not an amount to cover.
+    function _legInStart(bytes calldata legsIn, address token) private pure returns (uint256) {
+        uint256 n = PackedArrays.validateFixed(legsIn, PackedArrays.LEG_IN_STRIDE);
+        for (uint256 i; i < n; i++) {
+            (address t, uint256 start,) = PackedArrays.legIn(legsIn, i);
+            if (t == token) return Proportional.isProportional(start) ? 0 : start;
+        }
+        return 0;
     }
 
     /// @dev `module.proceedsAsset(data)` — best-effort, same posture as

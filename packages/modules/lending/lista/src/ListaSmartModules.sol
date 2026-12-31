@@ -126,12 +126,13 @@ contract ListaSmartSupplyCollateralModule is IMakerModule {
 // first, the burn reverts — fail closed, nothing partial.
 //
 // ⚠ THE LEG IS PRICED IN COIN, THE ITEM IN LP (review 2026-10-06). The core prices
-// `legsIn[0]` (coin) and measures the coin that lands; `item.amount` is LP. Nothing
+// the coin's input leg and measures the coin that lands; `item.amount` is LP. Nothing
 // on-chain ties the two, so the maker's signature has to: sign
-// `minOutRateE18 · item.amount / 1e18 ≥ legsIn[0].start` — then a one-coin removal
+// `minOutRateE18 · item.amount / 1e18 ≥ leg.start` (summed over the items, when
+// several fund the leg) — then a one-coin removal
 // that pays MORE than the leg is refunded to the maker and one that pays LESS cannot
 // happen (the provider reverts under the rate). Signed looser, the shortfall
-// between what landed and `legsIn[0]`'s `owed` is pulled from the maker's WALLET
+// between what landed and the leg's `owed` is pulled from the maker's WALLET
 // by {Core._payInputsToSolver} / `Batch._stepPull`. A StableSwap one-coin removal
 // never yields exactly `owed`, so over-delivery is the normal case: on `matchSettle`
 // it is refunded since core B-1 (2026-10-06); before that the netted path reverted.
@@ -139,8 +140,9 @@ contract ListaSmartSupplyCollateralModule is IMakerModule {
 // to the blob: {proceedsAsset} reads the coin THROUGH the provider
 // (`IListaSmartProvider(provider).dex().coins(coinIndex)`), so the stranded-proceeds
 // preflight runs for this item; and {takeFloored} ({ITakeFloor}) reports
-// `minOutRateE18 · item.amount / 1e18 ≥ legsIn[0].start ∧ legsIn[0].token == coin`,
-// which `SettlementLensChecks.validateOrder` flags when false.
+// `minOutRateE18 · item.amount / 1e18 ≥ legStart ∧ legToken == coin`, which
+// `SettlementLensChecks.validateOrder` flags when false. The lens passes the coin's own
+// leg, whichever index it has, less what the leg's other items bring (task 18).
 //
 // `data = abi.encode(provider, moolah, coinIndex, minOutRateE18, MarketParams[, nonce, deadline, v, r, s])`
 //   — provider@0, moolah@32, coinIndex@64, minOutRate@96, MarketParams@128
@@ -187,9 +189,8 @@ contract ListaSmartTakerModule is ITakerModule, IProceedsAsset, ITakeFloor {
 
     /// @inheritdoc ITakeFloor
     /// @dev The LP→coin bridge the core cannot see (see the header): the full-fill
-    ///      floor `item.amount · minOutRateE18 / 1e18` must cover `legsIn[0].start`,
-    ///      and the leg must be denominated in the coin paid out. Floors computed
-    ///      exactly as {takeOnBehalf} computes them; a rate whose multiply would
+    ///      floor `item.amount · minOutRateE18 / 1e18` must cover `legStart`, and the
+    ///      leg must be denominated in the coin paid out. A rate whose multiply would
     ///      overflow reverts every fill, so it reports `false` rather than reverting.
     function takeFloored(uint256 amount, address legToken, uint256 legStart, bytes calldata data)
         external
@@ -197,8 +198,21 @@ contract ListaSmartTakerModule is ITakerModule, IProceedsAsset, ITakeFloor {
         override
         returns (bool)
     {
+        (bool fits, uint256 floor) = _signedFloor(amount, data);
+        return fits && floor >= legStart && legToken == proceedsAsset(data);
+    }
+
+    /// @inheritdoc ITakeFloor
+    /// @dev Coin units. 0 for an overflowing rate: that item delivers nothing.
+    function proceedsFloor(uint256 amount, bytes calldata data) external pure override returns (uint256 floor) {
+        (, floor) = _signedFloor(amount, data);
+    }
+
+    /// @dev `amount · minOutRateE18 / 1e18`, exactly as {takeOnBehalf} computes it;
+    ///      `(false, 0)` where that multiply overflows.
+    function _signedFloor(uint256 amount, bytes calldata data) private pure returns (bool fits, uint256 floor) {
         uint256 rate = uint256(bytes32(data[96:128]));
-        if (rate != 0 && amount > type(uint256).max / rate) return false;
-        return amount * rate / 1e18 >= legStart && legToken == proceedsAsset(data);
+        if (rate != 0 && amount > type(uint256).max / rate) return (false, 0);
+        return (true, amount * rate / 1e18);
     }
 }

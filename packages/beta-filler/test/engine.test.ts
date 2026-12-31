@@ -59,6 +59,8 @@ function world() {
     mined: 0,
     inFlightExtra: 0,
     refuseRaw: false,
+    /** sendRawTransaction relays the tx but the client times out; lookups do not see it yet. */
+    timeoutRaw: false,
     gasPrice: GAS_PRICE,
     usdrif: 0n,
     rif: 0n,
@@ -126,6 +128,7 @@ function world() {
       const t = parseTransaction(serializedTransaction);
       const hash = keccak256(serializedTransaction);
       w.sent.push({ to: t.to ?? undefined, data: t.data!, hash, gas: t.gas, nonce: t.nonce, value: t.value });
+      if (w.timeoutRaw) throw new Error("The request took too long to respond.");
       return hash;
     },
     getTransactionReceipt: async () => {
@@ -135,7 +138,7 @@ function world() {
       return { status: w.receipt, gasUsed: 100_000n, effectiveGasPrice: w.gasPrice };
     },
     getTransaction: async ({ hash }: { hash: Hex }) => {
-      if (w.refuseRaw) throw new TransactionNotFoundError({ hash });
+      if (w.refuseRaw || w.timeoutRaw) throw new TransactionNotFoundError({ hash });
       return {};
     },
     readContract: async ({ functionName, address }: { functionName: string; address: Address }) => {
@@ -229,6 +232,23 @@ describe("tick state machine", () => {
     expect(e.guard.gas.remaining(GAS, Date.now())).toBe(cfg.gas.hourlyWei);
     expect(e.budgetsLeft().routeFills).toBe(60n);
     expect(e.guard.admit(entry("01").orderHash, "route", Date.now())).toMatchObject({ global: false });
+  });
+
+  it("a send that times out after relaying stays pending and is recorded as filled once it mines (task 22)", async () => {
+    const { w, chain } = world();
+    w.timeoutRaw = true;
+    const { e, logs, cfg } = await engine({}, undefined, chain);
+    const entries = [entry("01")];
+    const t1 = await e.tick({ fetchEntries: async () => entries });
+    expect(t1).toMatchObject({ pending: true, outcomes: [{ status: "pending", tx: w.sent[0]!.hash }] });
+    w.receipt = "success";
+    const t2 = await e.tick({ fetchEntries: async () => entries });
+    expect(t2.resolution).toMatchObject({ status: "success", pending: { hash: w.sent[0]!.hash } });
+    expect(logs.some((l) => l.includes("filled") && l.includes(w.sent[0]!.hash))).toBe(true);
+    // One tx, charged once at the receipt's cost; the order is held, not filled again.
+    expect(w.sent).toHaveLength(1);
+    expect(e.guard.gas.remaining(GAS, Date.now())).toBe(cfg.gas.hourlyWei - 100_000n * GAS_PRICE);
+    expect(e.budgetsLeft().routeFills).toBe(59n);
   });
 
   it("paused: resolves the outstanding tx but sends nothing new", async () => {

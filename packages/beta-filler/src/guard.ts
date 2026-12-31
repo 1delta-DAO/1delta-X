@@ -1,4 +1,4 @@
-import { keccak256, TransactionNotFoundError, type Address, type Hex } from "viem";
+import { keccak256, TransactionNotFoundError, TransactionReceiptNotFoundError, type Address, type Hex } from "viem";
 
 import type { Chain } from "./chain";
 import type { GasPolicy } from "./config";
@@ -404,7 +404,7 @@ export interface SendRequest {
 export type BroadcastResult =
   | { kind: "refused"; reason: string }
   | { kind: "sent"; tx: Hex; pending: PendingTx }
-  /** The node refused the raw tx (and does not know it): nothing was sent, nothing stays charged. */
+  /** The node definitely rejected the raw tx (and does not know it): nothing was sent, nothing stays charged. */
   | { kind: "failed"; reason: string };
 
 /**
@@ -418,7 +418,9 @@ export type BroadcastResult =
  *     market — and computes its hash;
  *  3. CHARGES conservatively (gas at the full limit, plus the caller's budget
  *     reservation), records the tx as pending and COMMITS the state;
- *  4. broadcasts the raw bytes.
+ *  4. broadcasts the raw bytes. Only a DEFINITE rejection ({@link isDefiniteRejection})
+ *     of a tx the node does not know undoes step 3; after any other send error the tx
+ *     may still mine, so it stays pending and charged.
  *
  * A later tick resolves it ({@link resolvePending}): the receipt's real gas cost
  * replaces the limit-priced charge, a revert releases the reservation and is a
@@ -490,12 +492,13 @@ export async function broadcast(chain: Chain, guard: Guard, a: SendRequest, now:
   try {
     await chain.pub.sendRawTransaction({ serializedTransaction: raw });
   } catch (e) {
-    // Only a DEFINITE "not found" proves the node refused the bytes. An RPC error /
-    // timeout / 429 on the check is no evidence either way: the tx stays pending
-    // (nothing else is sent), and resolvePending re-broadcasts it if it was lost.
-    const known = await txKnown(chain.pub, hash);
-    if (known === false) {
-      // Refused by the node: undo the charges and the pending record.
+    // A timeout / 5xx / dropped connection may follow a relayed tx, and a "not found"
+    // right after it may come from a backend that has not seen the tx yet. Undo only
+    // when the node's own answer says it rejected the bytes AND it does not know the
+    // hash (an earlier endpoint of the fallback walk may have accepted them). Else the
+    // tx stays pending (nothing else is sent) and resolvePending settles, re-broadcasts
+    // or drops it.
+    if (isDefiniteRejection(e) && (await txKnown(chain.pub, hash)) === false) {
       guard.gas.settle(hash, GAS, 0n);
       if (a.reserve) guard.budgets[a.reserve.budget]?.settle(hash, a.reserve.token, 0n);
       guard.setPending(undefined);
@@ -555,11 +558,45 @@ export interface ReceiptLog {
 type ReceiptPub = Pick<Chain["pub"], "getTransactionReceipt" | "getTransaction"> &
   Partial<Pick<Chain["pub"], "sendRawTransaction" | "getTransactionCount">>;
 
-/** viem's `TransactionNotFoundError` anywhere in an error's cause chain (by class or name). */
-export function isTxNotFound(e: unknown): boolean {
+/**
+ * The answers with which a node rejects a raw tx outright (it never enters the pool):
+ * RSKj's validators (`TxPendingValidator`, `TransactionPoolImpl`, `EthModuleTransactionBase`)
+ * and the geth / anvil wordings. Matched by text: RSKj's pool rejections share their code
+ * (-32010) with "pending transaction with same hash already exists", which is not one.
+ */
+const DEFINITE_REJECTION = new RegExp(
+  [
+    "nonce too (?:low|high)",
+    "insufficient funds",
+    "sender account (?:doesn't exist|is deleted)",
+    "gas price (?:lower than block's minimum|exceeds cap|not enough to bump)",
+    "higher than the block's gas limit",
+    "basic cost is above the gas limit",
+    "size is higher than defined maximum",
+    "account exceeds quota",
+    "invalid (?:transaction signature|sender|chain ?id)",
+    "intrinsic gas too low",
+    "exceeds block gas limit",
+    "transaction underpriced",
+  ].join("|"),
+  "i",
+);
+
+/**
+ * Whether a send error is the node's own rejection of the tx. Anything else (a timeout,
+ * a 429 / 5xx, "already known", an unrecognised message) does not prove it was not relayed.
+ */
+export function isDefiniteRejection(e: unknown): boolean {
+  if (!(e instanceof Error)) return false;
+  // viem's `details` is the node's message alone; its `message` adds the URL and the request body.
+  return DEFINITE_REJECTION.test("details" in e && typeof e.details === "string" ? e.details : e.message);
+}
+
+/** viem error `cls` anywhere in an error's cause chain (by class or name). */
+function hasCause(e: unknown, cls: typeof TransactionNotFoundError | typeof TransactionReceiptNotFoundError, name: string): boolean {
   let cur = e as { name?: unknown; cause?: unknown } | undefined;
   for (let i = 0; cur && i < 6; i++) {
-    if (cur instanceof TransactionNotFoundError || cur.name === "TransactionNotFoundError") return true;
+    if (cur instanceof cls || cur.name === name) return true;
     cur = cur.cause as typeof cur;
   }
   return false;
@@ -574,7 +611,7 @@ export async function txKnown(pub: Pick<Chain["pub"], "getTransaction">, hash: H
   try {
     return !!(await pub.getTransaction({ hash }));
   } catch (e) {
-    return isTxNotFound(e) ? false : undefined;
+    return hasCause(e, TransactionNotFoundError, "TransactionNotFoundError") ? false : undefined;
   }
 }
 
@@ -587,8 +624,11 @@ export async function txKnown(pub: Pick<Chain["pub"], "getTransaction">, hash: H
  *    action and, before the timeout only, releases the budget reservation;
  *  • not mined after RECEIPT_TIMEOUT_MS: marked timed out (the reservation is final);
  *  • overdue ({@link REBROADCAST}.afterMs after its last broadcast) and the account's
- *    MINED nonce is past the tx's own: another tx took the nonce (a hand-replaced
- *    tx) — dropped at once, the charges kept (a same-data speed-up may have filled);
+ *    MINED nonce is past the tx's own: when the node DEFINITELY has neither a receipt
+ *    (`TransactionReceiptNotFoundError`) nor the tx (`TransactionNotFoundError`),
+ *    another tx took the nonce (a hand-replaced tx) — dropped at once, the charges
+ *    kept (a same-data speed-up may have filled). Otherwise the tx may be our own,
+ *    mined: it stays pending, neither re-broadcast nor dropped;
  *  • not mined, and DEFINITELY unknown to the node (`TransactionNotFoundError`)
  *    {@link REBROADCAST}.afterMs after its last broadcast: the recorded raw bytes
  *    are re-broadcast (same nonce, same hash), at most {@link REBROADCAST}.max times;
@@ -609,19 +649,25 @@ export async function resolvePending(chain: { pub: ReceiptPub; me?: Address }, g
   let known: boolean | undefined = true;
   let rebroadcast: Resolution["rebroadcast"];
   if (sinceBroadcast >= REBROADCAST.afterMs || age >= BACKOFF.pendingDropMs) {
-    // One extra read, overdue path only: a mined nonce past ours means this tx can
-    // never mine. Re-read the receipt first — it may have mined since the first read.
+    // One extra read, overdue path only: a mined nonce past ours means this tx has
+    // mined or never will. Only a definite "not found" on BOTH the receipt (re-read:
+    // it may have mined since the first read) and the tx says "never will".
+    let noncePassed = false;
     if (p.nonce >= 0 && chain.me && chain.pub.getTransactionCount) {
       const mined = await chain.pub.getTransactionCount({ address: chain.me, blockTag: "latest" }).catch(() => undefined);
       if (mined !== undefined && mined > p.nonce) {
+        noncePassed = true;
         receipt = await readReceipt(chain.pub, p.hash);
         if (receipt) return applyReceipt(guard, p, receipt, now);
-        if (key) guard.onDropped(key, now, BigInt(p.expiry), `tx ${p.hash} replaced (nonce ${p.nonce} used by another tx)`);
-        guard.setPending(undefined);
-        return { status: "dropped", pending: p, gasCostWei: BigInt(p.gasLimit) * BigInt(p.gasPrice), replaced: true };
+        known = receipt === null ? await txKnown(chain.pub, p.hash) : undefined;
+        if (known === false) {
+          if (key) guard.onDropped(key, now, BigInt(p.expiry), `tx ${p.hash} replaced (nonce ${p.nonce} used by another tx)`);
+          guard.setPending(undefined);
+          return { status: "dropped", pending: p, gasCostWei: BigInt(p.gasLimit) * BigInt(p.gasPrice), replaced: true };
+        }
       }
     }
-    known = await txKnown(chain.pub, p.hash);
+    if (!noncePassed) known = await txKnown(chain.pub, p.hash);
     const attempts = p.rebroadcasts ?? 0;
     if (known === false && p.raw && chain.pub.sendRawTransaction && attempts < REBROADCAST.max && sinceBroadcast >= REBROADCAST.afterMs && age < BACKOFF.pendingDropMs) {
       let error: string | undefined;
@@ -649,11 +695,15 @@ export async function resolvePending(chain: { pub: ReceiptPub; me?: Address }, g
 
 type Receipt = { status: string; gasUsed: bigint; effectiveGasPrice?: bigint; logs?: readonly ReceiptLog[] };
 
-async function readReceipt(pub: ReceiptPub, hash: Hex): Promise<Receipt | undefined> {
+/**
+ * The receipt of `hash`; `null` when the node definitely has none, `undefined` when
+ * the RPC could not say (timeout, 429, a 5xx) — no evidence that the tx is not mined.
+ */
+async function readReceipt(pub: ReceiptPub, hash: Hex): Promise<Receipt | null | undefined> {
   try {
-    return (await pub.getTransactionReceipt({ hash })) as Receipt | undefined;
-  } catch {
-    return undefined; // not mined (yet), or the RPC hiccupped: stay pending
+    return await pub.getTransactionReceipt({ hash });
+  } catch (e) {
+    return hasCause(e, TransactionReceiptNotFoundError, "TransactionReceiptNotFoundError") ? null : undefined;
   }
 }
 

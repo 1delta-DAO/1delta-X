@@ -30,22 +30,22 @@ import {RouteSandbox} from "./RouteSandbox.sol";
 ///  mid-fill and approve the router from an identity that owns it. That is this
 ///  contract, and it is the whole reason it exists.
 ///
-///  The flow (`CallbackMode.PostInputsTypedDirect` — Fusion's `takerInteraction` ordering)
-///  ──────────────────────────────────────────────────────────────────────────────
-///    1. `executeFill` → `settlement.fillWithCallback(..., PostInputsTypedDirect,
-///       takerData, plan.minBumpBps)` — the filler's price floor rides along.
+///  The flow (`CallbackMode.PostInputsDirect` + {onFill} by default; `PostInputsTypedDirect` +
+///  {onSettlementFill} only for a plan that needs a priced amount: a same-token output leg,
+///  `amountOutOffset` set, or NATIVE delivery — see {_typed})
+///    1. `executeFill` → `settlement.fillWithCallback(..., mode, takerData,
+///       plan.minBumpBps)` — the filler's price floor rides along.
 ///    2. Settlement pays the maker's `tokenIn` to `ctx.filler` — THIS contract,
 ///       because this contract is the `msg.sender` of the fill.
-///    3. EXECUTOR calls `onSettlementFill` here with the fill's resolved per-leg
-///       amounts: PUSH the input (less any output leg owed in that same token) to
+///    3. EXECUTOR calls the callback here (the typed one also gets the resolved per-leg
+///       amounts): PUSH the input (less any output leg owed in that same token) to
 ///       {RouteSandbox}, which approves the route's target, fires the aggregator's
 ///       calldata and sweeps everything back; then check the proceeds against `minOut`.
-///    4. Settlement pulls `tokenOut` from this contract (Permit3, falling back to
-///       a direct `transferFrom`) and delivers it to the maker.
+///    4. Settlement pulls `tokenOut` from this contract by a direct `transferFrom`
+///       and delivers it to the maker.
 ///
-///  Step 4 is why `onSettlementFill` approves Settlement for the proceeds, and why the
-///  fill is started with the DIRECT bit ({CallbackMode.PostInputsTypedDirect}): this contract never
-///  holds a Permit3 allowance, so the pull would probe Permit3, fail, read the
+///  Step 4 is why the callback approves Settlement for the proceeds, and why both modes carry
+///  the DIRECT bit: with no Permit3 allowance here, the pull would probe Permit3, fail, read the
 ///  strict flag and only then fall back to the ERC20 `transferFrom` — 8.2k
 ///  gas per fill for nothing. The DIRECT bit tells the core to go straight to
 ///  the `transferFrom` for the FILLER'S legs (the maker's pull is untouched).
@@ -103,7 +103,7 @@ import {RouteSandbox} from "./RouteSandbox.sol";
 ///  figure: too high and the swap reverts, too low and the surplus strands here.
 ///
 ///  `RoutePlan.amountInOffset` is the fix — the offset of the 32-byte amount
-///  inside the route's calldata, which {onSettlementFill} overwrites with the balance
+///  inside the route's calldata, which the fill callback overwrites with the balance
 ///  actually received (less the output legs owed in that token) before firing it.
 ///  Set it and the route follows the fill;
 ///  leave it {NO_PATCH} for a fixed-input SELL order, where the quoted figure is
@@ -260,7 +260,7 @@ import {RouteSandbox} from "./RouteSandbox.sol";
 ///  pull (`TransferFromFailed`; review 2026-10-05 S1). Pinned in
 ///  `test/AggregatorAmountMismatch.t.sol`.
 ///
-///    • ITEM-FREE orders — {executeFill} (`fillWithCallback`, `PostInputsTypedDirect`).
+///    • ITEM-FREE orders — {executeFill} (`fillWithCallback`; mode per {_typed}).
 ///    • ITEM-BEARING orders — {executeItemFill}. The core's `PostInputs` mode is
 ///      item-free (`ReverseModeRequiresNoItems`), so this entry drives a ONE-ORDER
 ///      `matchSettle` plan instead: items that produce the input (a TAKE —
@@ -577,8 +577,8 @@ interface IUniswapV3PoolSwap {
         returns (int256 amount0, int256 amount1);
 }
 
-/// @notice The resolved route handed to {AggregatorFillSolver.onSettlementFill} (as the
-///         typed callback's `userData`) and to {AggregatorFillSolver.onMatchRoute}.
+/// @notice The resolved route handed to {AggregatorFillSolver.onFill}, {AggregatorFillSolver.onSettlementFill}
+///         (as the typed callback's `userData`) and {AggregatorFillSolver.onMatchRoute}.
 /// @dev    A STRUCT rather than a parameter list, deliberately. The flat form hit
 ///         the stack limit at six arguments under the legacy profile this package
 ///         compiles with, and every future field would hit it again; a struct
@@ -630,7 +630,7 @@ struct FillRoute {
     /// @dev The order's distinct leg tokens; `tokens[0]` = `legsIn[0]`'s token.
     address[] tokens;
     /// @dev Each token's balance, taken in `executeFill` BEFORE Settlement moved
-    ///      anything. Everything `onSettlementFill` spends is measured against these, so the
+    ///      anything. Everything a fill callback spends is measured against these, so the
     ///      callback can only ever reach this fill's own proceeds. `0` (unread) for
     ///      an output-only token on the direct path, which never lands here.
     uint256[] before;
@@ -1057,7 +1057,7 @@ contract AggregatorFillSolver {
         // A callback that never ran means the swap never happened, and any
         // delivery that nonetheless succeeded came out of this contract's own
         // balance. Settlement cannot report that, so we check the state only
-        // `onSettlementFill` could have advanced.
+        // {onFill} / {onSettlementFill} could have advanced.
         if (_active != 3) {
             _active = 1;
             revert CallbackDidNotRun();

@@ -131,6 +131,16 @@ contract ExactlyDepositModule is IMakerModule {
 // trailing `signedValue` word. Without it the signature commits to THIS fill's slice
 // and verifies only on a full fill; sign `signedValue = item total` for partial fills
 // ({PermitHelper}, audit 2026-09-30 L-AAVE-2).
+/// @dev ⚠ A FIXED REPAY AGAINST AN ALREADY-CLOSED POSITION SKIPS, AND THE ORDER STILL
+///      FILLS. If the maker's fixed borrow at the signed `maturity` is empty (repaid by
+///      the maker, another order or a third party), this item pulls nothing and returns;
+///      before 2026-10-06 it reverted (Exactly divides by zero) and blocked the fill.
+///      So a "close my position" order (`[repay, withdraw]`) now fills and its other
+///      items RUN: the collateral is withdrawn although this order repaid nothing.
+///      Value-preserving: the repay funds stay with the maker. Only the signed
+///      `maturity` is read, so debt in another maturity or the floating pool is not
+///      repaid instead. {ExactlyPreFundModule} skips the same way and sweeps the
+///      delivered funds to the maker.
 contract ExactlyRepayModule is IMakerModule {
     IPermit3 public immutable permit3;
     address public immutable settlement;
@@ -400,6 +410,16 @@ contract ExactlyTakerModule is ITakerModule, IPositionSource, ITakeFloor {
         (uint256 op,,, uint256 maturity, uint256 bound) =
             abi.decode(data, (uint256, address, address, uint256, uint256));
         return op != uint256(Op.Withdraw) || maturity <= block.timestamp || bound != 0;
+    }
+
+    /// @inheritdoc ITakeFloor
+    /// @dev `minAssetsRequired` on the pre-maturity fixed withdraw (capped at the face,
+    ///      which the discount never exceeds); the exact `amount` on every other branch.
+    function proceedsFloor(uint256 amount, bytes calldata data) external view override returns (uint256) {
+        (uint256 op,,, uint256 maturity, uint256 bound) =
+            abi.decode(data, (uint256, address, address, uint256, uint256));
+        if (op != uint256(Op.Withdraw) || maturity <= block.timestamp || bound > amount) return amount;
+        return bound;
     }
 
     /// @inheritdoc IPositionSource
