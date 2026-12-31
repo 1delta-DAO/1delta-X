@@ -1,6 +1,6 @@
 # 16. Solver: the live `amountOutOffset` patch writes `pricedOut[0]`, not the anchor output leg
 
-- **Status:** fixed in the tree (2026-10-14, branch `zero-capital-item-fills`): the exact-output word is the anchor leg's price (`pricedOut[0]` on direct orders, the sum of the anchor-token legs on pull orders); pinned by `AggregatorPatchAndItemGuards.t.sol`. Ships with the solver v3 deploy.
+- **Status:** done, live since 2026-10-15 in solver v3 (`0x5987A4AFE1b680DAC657506B69C56b06FFe86cD1`; the fix is in its verified source). The exact-output word is the anchor leg's price (`pricedOut[0]` on direct orders, the sum of the anchor-token legs on pull orders); pinned by `AggregatorPatchAndItemGuards.t.sol`.
 - **Layer:** contract
 - **Package:** `packages/solvers` (`AggregatorFillSolver.sol`)
 - **Severity:** low — revert only, no funds; needs a solver redeploy
@@ -11,7 +11,7 @@
 
 `onSettlementFill` passes `pricedOut[0]` (the price of `legsOut[0]`) as the value to
 write into the route's `amountOut` word
-([AggregatorFillSolver.sol:1088](../packages/solvers/src/aggregator/AggregatorFillSolver.sol#L1088)).
+([AggregatorFillSolver.sol](../../packages/solvers/src/aggregator/AggregatorFillSolver.sol)).
 Since the 2026-10-05 anchor fix the solver's floor/cap apply to `outAnchor` — the first
 output token no input leg pays — which is not `legsOut[0]` when a fee leg is listed
 first. With `legsOut = [tokenIn fee → originator, tokenOut → maker]` the exact-output

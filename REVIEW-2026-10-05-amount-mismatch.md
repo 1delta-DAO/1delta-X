@@ -455,7 +455,8 @@ the quote by design).
 
 Four review agents (contracts, modules + tooling, filler, book/app/SDK) read the full
 working set before it was merged. No critical or high finding; no path loses maker
-or filler principal. What remains, strictly split by layer (task files in `tasks/`):
+or filler principal. What remained, strictly split by layer (task files in `tasks/`;
+16–22 are done as of 2026-12-31, 23–27 are open):
 
 ### Smart contracts (Settlement untouched by all)
 

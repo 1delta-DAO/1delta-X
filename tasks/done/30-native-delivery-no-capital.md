@@ -1,11 +1,11 @@
 # 30. Native RBTC delivery without filler capital (NativeBalance view + solver v3)
 
-- **Status:** contracts DEPLOYED 2026-10-15 (NativeBalance `0xA45ec376…854c`, solver v3 `0x5987A4AF…6cD1`, verified; docs/deployment-rootstock-beta.md). Remaining: the off-chain switch — filler `AGGREGATOR_SOLVER` v2→v3 (with v2 kept for orders naming it), `NATIVE_BALANCE` in the filler and book, `VITE_DEPLOYMENTS[30].nativeBalance` in the app, the SDK's chain-30 `NATIVE_BALANCE` constant, and a first small live RBTC fill.
+- **Status:** done. Contracts deployed 2026-10-15 (NativeBalance `0xA45ec376…854c`, solver v3 `0x5987A4AF…6cD1`, verified; docs/deployment-rootstock-beta.md); filler, book, app and SDK switched the same day (`7147de8`). Live RBTC fill on mainnet 2026-12-09, block 9,481,406: `0xaa7adb7f45fbf7afbe4334889e7d01fc206d9ae599b7f8c3540670fdd34b4b31` (USD₮0 in; the solver unwrapped WRBTC and sent 0.0000660525 RBTC to the maker in the fill, 334,845 gas).
 - **Layer:** contracts (periphery + solver) + filler + app + sdk + book
 - **Package:** `packages/periphery`, `packages/solvers`, `packages/beta-filler`, `packages/app`, `packages/sdk`, `packages/orderbook-worker`
 - **Severity:** design flaw: native receipts needed per-fill capital (inventory or flash)
 - **Opened:** 2026-10-14
-- **Plan:** [docs/native-rbtc-delivery-plan.md](../docs/native-rbtc-delivery-plan.md)
+- **Plan:** [docs/native-rbtc-delivery-plan.md](../../docs/native-rbtc-delivery-plan.md)
 
 ## Problem
 

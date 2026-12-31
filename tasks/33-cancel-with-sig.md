@@ -1,7 +1,8 @@
 # 33. Gasless on-chain cancel: `cancelOrdersWithSig`
 
-- **Status:** in progress (2026-12-03), branch `cancel-with-sig`. Phases 0–4 and 7 done, phase 5 library half
-  done; the workers, the filler wiring and the app (phases 5–6) are open. See [Progress](#progress-2026-12-03).
+- **Status:** in progress. Phases 0–4 and 7 and the library half of phase 5 are merged into `next-settlement`
+  (`c554996`, 2026-12-23), not into `main`; the workers, the filler wiring and the app (phases 5–6) are open.
+  See [Progress](#progress-2026-12-03).
   Planned for the audited Settlement deployment
 - **Layer:** contracts (core: Settlement) + SDK + filler/relay + orderbook + app
 - **Package:** `packages/core` (`src/settlement/NonceManager.sol`, `Signatures.sol`), `packages/sdk`, `packages/filler-worker`, `packages/orderbook`, `packages/app`
@@ -206,7 +207,7 @@ cancel, and the separate soft-cancel signature is not needed on this path.
 
 ## Progress (2026-12-03)
 
-Branch `cancel-with-sig`, not merged. Nothing here touches the live beta.
+Built on branch `cancel-with-sig`, merged into `next-settlement` on 2026-12-23. Nothing here touches the live beta.
 
 ### Measured (phase 0), clean `core-deploy` builds
 

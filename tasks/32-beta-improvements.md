@@ -1,6 +1,9 @@
 # 32. Beta improvements: redemption-backed USDRIF fills, batched approvals, open gaps
 
-- **Status:** open (2026-11-25)
+- **Status:** Parts 1 and 2 done; two operator items of Part 3 are left (2026-12-31), neither needs code:
+  [Part 3](#part-3-open-gaps-from-earlier-reviews) item 1 (post the allowances reply) and item 5 (decide the RIF float).
+  Part 1's solver (v1, `0x8EbfD8ee…2743`) was deployed 2026-12-01 and retired 2026-12-03; redemption-backed
+  fills run on v2, whose remaining launch check is in [task 34](34-redeem-solver-v2.md).
 - **Layer:** contracts (deploy of an existing solver, no new Solidity planned) + filler + app + reporting
 - **Package:** `packages/solvers` (`src/inventory/RootstockInventorySolver.sol`), `packages/beta-filler`, `packages/filler-worker`, `packages/app`, `packages/orderbook-worker`
 - **Severity:** high (part 1); medium–low for the rest, per item
@@ -56,25 +59,25 @@ the exec fee paid from its RBTC float. It has fork tests and an audit suite, but
    (MoC exec fee = `(execCost + 255,000) × basefee`; whole `msg.value` consumed; no refund
    when an op fails; execution floor 3 blocks; see memory `moc-usdrif-onchain-facts`).
    _Done: 65/65 (`RootstockInventorySolver.t.sol` + `…Audit.t.sol`), nothing drifted; the exec-fee formula and the consumed `msg.value` are asserted on the live fork._
-4. [ ] Deploy and verify on Rootstock (Blockscout, or the Sourcify workaround from the
+4. [x] Deploy and verify on Rootstock (Blockscout, or the Sourcify workaround from the
    2026-10-09 deploy). Owner = the deployer; operator = `0xcafe…083a`.
-   _Script ready (`DeployRootstockInventorySolver.s.sol`, dry-run simulated against mainnet 2026-11-25: 5.01M gas ≈ 0.000131 RBTC); NOT deployed._
-5. [ ] Configure; every limit fails closed until it is set:
+   _Done 2026-12-01: `0x8EbfD8ee6736B5797D77b1B5B22EBe7B668e2743` (block 9,459,761), Sourcify exact match. Retired 2026-12-03 for v2 (task 34)._
+5. [x] Configure; every limit fails closed until it is set:
    - `setFillRoute(USDT0, USDRIF, minRateWad)`, the floor on USDRIF received per USDT0 paid;
    - `setOutflowLimit(USDT0, …)` and `setMaxOutflowPerFill(USDT0, …)`, at most the $1k beta
      cap per fill;
    - `setupTokenApproval(USDT0)` (Settlement pull) and USDRIF → MoC core;
    - `setAggregator(SwapRouter02)` + `setSellRoute(RIF, USDT0, …)`, only if the solver's
      RIF is sold from the contract (see B.4).
-   _Script ready: `RootstockSolverSetup.configure` in `packages/solvers/script/DeployRootstockInventorySolver.s.sol` (`setupTokenApproval(USDT0)` is done by the constructor; no MoC approval is needed — each redemption `forceApprove`s its `qTP`; no sell route: option (a))._
-6. [ ] Fund it: a USDT0 float moved from the EOA, and an RBTC float for exec fees
-   _**2026-12-03: deployed 2026-12-01 with this step open (`FUND_*` = 0), and the EOA's
-   approvals never sent. Nothing filled for two days. Part 1 is "deployed, not live" until
-   the [fill-path launch gate](../docs/fill-path-launch-gate.md) passes.**_
+   _Done with the deploy: `RootstockSolverSetup.configure` in `packages/solvers/script/DeployRootstockInventorySolver.s.sol` (`setupTokenApproval(USDT0)` is done by the constructor; no MoC approval is needed — each redemption `forceApprove`s its `qTP`; no sell route: option (a))._
+6. [x] Fund it: a USDT0 float moved from the EOA, and an RBTC float for exec fees
+   _Obsolete: v1 was deployed with this step open (`FUND_*` = 0) and filled nothing for two
+   days, the reason the [fill-path launch gate](../docs/fill-path-launch-gate.md) exists. v2
+   needs no float: it borrows from the operator EOA inside the fill._
    (≈ 0.0000089 RBTC per op at today's basefee, so a few hundred ops' worth is dust).
    _Script ready: `FUND_USDT0` / `FUND_RBTC_WEI` on the deploy script (default 0)._
-7. [ ] Add the address and config to `docs/deployment-rootstock-beta.md`.
-   _Runbook section added ("RootstockInventorySolver — NOT YET DEPLOYED (script ready)"); the address follows the deploy._
+7. [x] Add the address and config to `docs/deployment-rootstock-beta.md`.
+   _Done: section "RootstockInventorySolver (task 32)"._
 
 ### B. Filler (`packages/beta-filler`, `packages/filler-worker`)
 
@@ -257,6 +260,7 @@ Each item stands alone; check that it is still open before starting it.
    has expired or filled, as one batched prompt (Part 2).
    Status 2026-11-25: reply drafted in `docs/local/thread-reply-allowances.md` (gitignored);
    tick once it is posted. No code.
+   Status 2026-12-31: that file is not in this checkout, and nothing here records a post.
 2. [x] **Per-wallet open-order cap is enforced only in the app** (beta caps, 2026-10-22).
    An order posted straight to the orderbook skips `lib/betaCap.ts`. Enforce the $1k
    per-order and per-wallet-open cap in `packages/orderbook-worker` on announce, from the
@@ -278,6 +282,7 @@ Each item stands alone; check that it is still open before starting it.
    through swaps. Decide the float (≈ 20k RIF covers the $1k ticket cap), or the relayed
    redemption flow (no float, ~30 s settlement).
    Status 2026-11-25: open, an operator funding decision (no code).
+   Status 2026-12-31: still open; the EOA holds ~8,718 RIF against the ≈ 20k above.
 6. [x] **API route sources fail silently.** Nordstern answered HTTP 502 for a whole day
    (2026-11-24/25) and nothing alerted; quotes just lost the source. Count per-source
    successes, timeouts and errors, expose them on `/health`, and alert when a source has

@@ -1,6 +1,6 @@
 # 34. Redeem solver v2: one treasury, permit in the fill, redemption decoupled from the maker's token
 
-- **Status:** DEPLOYED 2026-12-03 at `0x4F3A17eaE5C9D0f5a8cdeB45365eDd00556DbA9A` (Sourcify exact match; config read back on chain), filler not switched yet. v1's RBTC withdrawn to the EOA. Was: BUILT. Contract `src/inventory/RootstockRedeemSolver.sol` (17,307 B), deploy script `script/DeployRootstockRedeemSolver.s.sol` (mainnet dry run: configuration verified, 0.000159 RBTC), fork tests (16 unit + 3 on the live core), filler `REDEEM_SOLVER_VERSION=2`. Policy as decided: every redeemable pair redeems (or mints) in its own fill (the regular path); batching is in the contract, unused for now.
+- **Status:** live since 2026-12-03 at `0x4F3A17eaE5C9D0f5a8cdeB45365eDd00556DbA9A` (Sourcify exact match; config read back on chain); the filler drives it and v1 is retired. Open: the rest of launch gate D, see [§9](#9-launch-gate-d-record-read-from-chain-2026-12-31). Contract `src/inventory/RootstockRedeemSolver.sol` (17,307 B), deploy script `script/DeployRootstockRedeemSolver.s.sol` (mainnet dry run: configuration verified, 0.000159 RBTC), fork tests (16 unit + 3 on the live core), filler `REDEEM_SOLVER_VERSION=2`. Policy as decided: every redeemable pair redeems (or mints) in its own fill (the regular path); batching is in the contract, unused for now.
 - **Package:** `packages/solvers` (new `src/inventory/RootstockRedeemSolver.sol`), `packages/beta-filler` (`redeem.ts`), `packages/filler-worker`
 - **Severity:** high (M1 economics and UX)
 - **Source:** the first redemption-backed fill, `0xe5f1fe37…4146` (2026-12-03), and the
@@ -146,4 +146,15 @@ The original questions, kept for the record:
 2. ✅ 2026-12-03. Approve v2 from the EOA for RIF, USDRIF and USD₮0: `scripts/admin.sh approve-solver-rif` three times (with v2 configured).
 3. ✅ 2026-12-03 (worker 0647b242, live at 21:35 UTC). Filler: `REDEEM_SOLVER` = the v2 address, `REDEEM_SOLVER_VERSION = "2"` (replaces the default-valued `USDRIF_RESERVE = "0"` line, 128-binding cap). The app's `#solver` page and dashboard name v2.
 4. ✅ 2026-12-03 (`0x3e7a…1079`, `0x6193…153c`, `0xf926…1a21`, `0x6778…da80`). Retire v1 (`packages/solvers/script/retire-v1.sh --send`, after the worker runs v2): withdraw its tokens and RBTC, `setFunder(0)`, `setOperator(EOA, false)`. Originally: revoke the EOA's RIF and USDRIF approvals to `0x8Ebf…2743`, `setFunder(0)`, the owner withdraws its 0.0002 RBTC.
-5. Launch gate D (quote probe 2026-12-03: $50 gasless RIF buy → `strategy: redeem`, 1,533.86 RIF, gasUnits 592,800; the app fill pending): the quote probe, one gasless fill in the app, the logs, the contract empty.
+5. Launch gate D: partly recorded, see §9.
+
+## 9. Launch gate D record (read from chain 2026-12-31)
+
+| Gate item | State |
+| --- | --- |
+| D1 quote probe | Partial. 2026-12-03: $50 gasless RIF buy → `strategy: redeem`, 1,533.86 RIF, gasUnits 592,800. **Open:** the probe at $20 and $200, approval and permit funding, RIF buy and USDRIF sell. |
+| D2 real fill | Fills on mainnet: 25 `fill` calls succeeded and 1 reverted up to 2026-12-24, 6 of them with the maker's permit in the fill. First permit-funded fill: `0x04cfecd2c8063480d681f571ffe546b8dd7a8017a6be97d06f1c52ad553e08b4` (2026-12-03, block 9,465,968, 499,571 gas), with `RedemptionInitiated` in its logs. The chain does not show whether a ticket came from the app. |
+| D3 fallbacks | **Open:** no record that a ticket still fills elsewhere when redeem steps aside. |
+| D4 balances | The contract holds no RIF, USDRIF or USD₮0, only its MOC fee float (245.94 MOC). |
+
+No call has carried more than one order yet, so `fillBatch` is unproven on mainnet.

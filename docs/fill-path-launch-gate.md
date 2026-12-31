@@ -81,15 +81,12 @@ just ticked). After the deploy, run D. Mark the task done only after D.
 
 ## Applying it now
 
-The redeem solver is **deployed, not live** until D passes (see
-[INVENTORY-POLICY §10–§11](../packages/beta-filler/INVENTORY-POLICY.md)). Open items
-against this gate as of 2026-12-03:
+`RootstockInventorySolver` (v1) was retired on 2026-12-03. Its replacement, redeem solver v2,
+has filled real tickets since that day, but D is not complete. State as of 2026-12-31
+(record: [task 34 §9](../tasks/34-redeem-solver-v2.md)):
 
-- B1/B2: contract RBTC still 0; USD₮0 not funded (USD₮0-paying paths off by choice).
-- B3: RIF and USDRIF approvals still 0.
-- A1: permit-funded (gasless) tickets: the EOA now relays the maker's permit first, as spot
-  does, and the redemption-backed fill follows on the next block. Built, not pushed.
-- A3: `REDEEM_OVER_INVENTORY` (commit `0842c04`) lets redemptions win over our own spot
-  inventory when they beat the DEX. Not pushed.
-- B5: `ALERT_MIN_RBTC` (0.001) sits above the usual RBTC top-up.
-- D: not run.
+- A1: closed. v2 runs the maker's permit inside the fill (6 such fills on mainnet).
+- A3: closed. `REDEEM_OVER_INVENTORY` (commit `0842c04`) is on by default.
+- B1–B3: closed. v2 pays from the operator EOA, which has approved it.
+- B5: open. `ALERT_MIN_RBTC` is still 0.001, above the usual RBTC top-up.
+- D1 and D3: open. The full quote probe and the fallback check are not recorded.

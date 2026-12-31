@@ -1,6 +1,6 @@
 # 17. Solver: `executeItemFill` silently ignores `minBumpBps` and `amountOutOffset`
 
-- **Status:** fixed in the tree (2026-10-14, branch `zero-capital-item-fills`): `executeItemFill` reverts `ItemFillUnsupported` on `minBumpBps != 0` or a set `amountOutOffset`; the SDK encoder refuses both too. Ships with the solver v3 deploy.
+- **Status:** done, live since 2026-10-15 in solver v3 (`0x5987A4AFE1b680DAC657506B69C56b06FFe86cD1`; the fix is in its verified source). `executeItemFill` reverts `ItemFillUnsupported` on `minBumpBps != 0` or a set `amountOutOffset`; the SDK encoder refuses both too.
 - **Layer:** contract
 - **Package:** `packages/solvers` (`AggregatorFillSolver.sol`)
 - **Severity:** low — an operator's floor silently does nothing; needs a solver redeploy
@@ -9,7 +9,7 @@
 
 ## Problem
 
-`executeItemFill` ([AggregatorFillSolver.sol:724](../packages/solvers/src/aggregator/AggregatorFillSolver.sol#L724))
+`executeItemFill` ([AggregatorFillSolver.sol](../../packages/solvers/src/aggregator/AggregatorFillSolver.sol))
 builds a one-order `matchSettle` plan. `matchSettle` has no `minBump`, and the netted
 path never patches `amountOut`, so both new `RoutePlan` fields are dropped (documented
 in the NatSpec near L285). An operator who sets a floor and sends an item-bearing order

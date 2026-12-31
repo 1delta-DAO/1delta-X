@@ -1,8 +1,9 @@
 # Native RBTC delivery without capital — plan (2026-10-14)
 
-**Status:** plan. Written after the in-fill unwrap (task 28) turned out to be unfillable by
-our zero-capital solver. Supersedes task 28's "inventory or solver v3 with PreDelivery"
-options; task 30 tracks the build.
+**Status:** built and live (contracts and switch 2026-10-15, live RBTC fill 2026-12-09;
+`tasks/done/30-native-delivery-no-capital.md`). Written after the in-fill unwrap (task 28)
+turned out to be unfillable by our zero-capital solver. Supersedes task 28's "inventory or
+solver v3 with PreDelivery" options.
 
 **Broader context:** this is one case of a general ordering flaw. See
 [fill-ordering-capital-plan.md](fill-ordering-capital-plan.md) (task 31). After that
@@ -151,8 +152,8 @@ in one 43k-gas `deposit` before signing (`lib/funding.ts`).
 
 - `NativeUnwrapModule` (deployed `0xB6107a1D…C735`) stays. It is the right tool for a
   filler that holds WRBTC (inventory, other venues) and for pull orders.
-- App and filler shape code for it stays dormant. The app's RBTC entry moves to the
-  `NativeBalance` shape once the solver v3 is live.
+- The app's RBTC entry signs the `NativeBalance` shape. The module shape is signed only when
+  the filler's quote names it: its WRBTC spot reserve fills it (task 32 Part 2, 2026-11-25).
 - **Erratum in its NatSpec** (`NativeUnwrapModule.sol`, the "Posture" note): it cites CoW's
   ETH buy token as an example of a full-gas send. CoW pays with Solidity `transfer`
   (2,300 gas, §6). The rest of the note is correct: a reverting receiver kills the fill

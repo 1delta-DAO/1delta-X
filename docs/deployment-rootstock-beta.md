@@ -24,7 +24,7 @@ deployer `0x00001d4754680958E7f8fe42D60842Ebde4Cb30D`, gas price 23,696,000 wei
 | AggregatorFillSolver | `0x33ccAcb24DA5c7f335819Da877FC03E4bf62E287` | settlement = Settlement, operators = [`0xcafe35944e3195d59b4a354Ea23D60a0445c083a`], policy = (maker 0, protocol 0, recipient 0x0) |
 | RouteSandbox (the solver's child) | `0xdadE4B0F9dEa9f2CC371E07f76653971b2c62C04` | (Settlement, Permit3, SolverCallbackExecutor); owner = the solver |
 
-## AggregatorFillSolver v2 (2026-10-12, commit 5388a6f) — LIVE (the filler still drives it; superseded by v3 below once the filler switches)
+## AggregatorFillSolver v2 (2026-10-12, commit 5388a6f) — superseded by v3 below (2026-10-15)
 
 Direct Uniswap-v3-style pool routes + ERC-2612 permits + gas pass (see packages/solvers
 README). Plain CREATE from the same deployer (nonce 4), profile `solvers-deploy` (via-IR,
@@ -73,7 +73,7 @@ owner.
 outputs delivered before inputs, which `AggregatorFillSolver` (PostInputs; `matchSettle`
 refuses pre-funded MAKE) cannot do without capital. It serves fillers that hold WRBTC. The
 app's RBTC receipts move to the capital-free `NativeBalance` + solver v3 design:
-docs/native-rbtc-delivery-plan.md. Order shape and fork proof: tasks/28 and
+docs/native-rbtc-delivery-plan.md. Order shape and fork proof: tasks/done/28 and
 `packages/modules/transfer/test/fork/NativeUnwrapRootstock.fork.t.sol`.
 
 **Filled by the filler's spot reserve** (task 32 Part 2, 2026-11-25, fork-proven). The
@@ -123,14 +123,18 @@ runs 1e6, Cancun), plain CREATE from the deployer at nonces 6 and 7.
 **Verified:** Sourcify exact match for both, jobs `00f57d55-70f8-4fe7-bddc-7a451461ab72`
 (NativeBalance) and `34443224-7ea3-49e8-8a6e-61ff8706c278` (solver).
 
-**Status: DORMANT until the off-chain switch.** The filler's `AGGREGATOR_SOLVER` still names
-v2, and native delivery is off until `NATIVE_BALANCE` (filler, book) and
-`VITE_DEPLOYMENTS[30].nativeBalance` (app) are set. Orders signed with v2 as their exclusive
-filler can only be filled by v2 until they expire: market orders within 5 minutes, limit
-orders up to 7 days. Retained spread on v3 is paid out with
-`sweepAll(tokens, to, 1)`; `e2e/sweep-solver.sh` does this.
+**Status: LIVE.** The filler, book and app were switched on 2026-10-15 (`7147de8`). Live
+native RBTC fill, 2026-12-09, block 9,481,406:
+`0xaa7adb7f45fbf7afbe4334889e7d01fc206d9ae599b7f8c3540670fdd34b4b31`. The last orders naming
+v2 as their exclusive filler expired by 2026-10-22 (limit orders live up to 7 days), so
+`AGGREGATOR_SOLVER_LEGACY` was removed from the filler's `wrangler.toml` on 2026-12-31.
+Retained spread on v3 is paid out with `sweepAll(tokens, to, 1)`; `e2e/sweep-solver.sh`
+does this.
 
-## RootstockInventorySolver (task 32) — DEPLOYED 2026-12-01
+## RootstockInventorySolver (task 32) — DEPLOYED 2026-12-01, RETIRED 2026-12-03
+
+Replaced by redeem solver v2 (below): tokens and RBTC withdrawn, funder and operator unset.
+The rest of this section is the record of v1.
 
 | contract | address | tx (block) |
 | --- | --- | --- |
@@ -143,7 +147,8 @@ orders up to 7 days. Retained spread on v3 is paid out with
 Owner = deployer `0x00001d4754680958E7f8fe42D60842Ebde4Cb30D`; operator and funder =
 `0xcafe35944e3195d59b4a354Ea23D60a0445c083a`; `usdt0()` = USD₮0, `rif()` = RIF; runtime
 20,668 B. Whole script: 5,569,386 gas, 0.000145 RBTC at 26.07 Mwei. Deployed unfunded
-(FUND_USDT0 / FUND_RBTC_WEI = 0). The filler names it in `wrangler.toml` (`REDEEM_SOLVER`).
+(FUND_USDT0 / FUND_RBTC_WEI = 0). The filler named it in `wrangler.toml` (`REDEEM_SOLVER`)
+until v2 replaced it.
 
 Redemption-backed USDRIF sells: `executeFillAndRedeem` pays the maker from the solver's
 USD₮0 float and `redeemTP`s the received USDRIF at MoC in the same transaction
@@ -270,7 +275,7 @@ See `packages/beta-filler/README.md`, "RIF-target mode".
 **Report:** `cd packages/beta-filler && REDEEM_SOLVERS=<address> EXCLUDE=<team,test wallets>
 npx tsx e2e/redemption-report.ts` (chain data only; `FORMAT=md` for the thread).
 
-## RootstockRedeemSolver, redeem solver v2 (task 34) — DEPLOYED 2026-12-03, not yet driven by the filler
+## RootstockRedeemSolver, redeem solver v2 (task 34) — LIVE since 2026-12-03
 
 | contract | address | tx (block) |
 | --- | --- | --- |
@@ -284,7 +289,10 @@ Owner = deployer `0x00001d4754680958E7f8fe42D60842Ebde4Cb30D`; operator and fund
 configuration calls, all status 1): 4,849,501 gas at 27 Mwei. Read back on chain: the five
 `fillMinRate` routes, the three per-fill / hourly caps and the SwapRouter02 allowlist match
 `RootstockRedeemSetup.defaults()`. Holds nothing by design; the operator EOA is the only
-treasury. Deploy, approvals and switch-over: `tasks/34-redeem-solver-v2.md` §8.
+treasury. Deploy, approvals and switch-over: `tasks/34-redeem-solver-v2.md` §8. First fill
+2026-12-03, block 9,465,701:
+`0x1b7c196315234c305771667e1d64a535f19c75e319c155e5b2bb991eaeec438d`; what is left of the
+launch gate: §9 there.
 
 **MOC fee float (2026-12-04).** MoC takes its 0.2 % mint/redeem fee in MOC, at a third off,
 when the op's SENDER (this solver, never the funder EOA) holds MOC and has approved MoC's core;

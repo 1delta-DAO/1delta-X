@@ -33,19 +33,22 @@ mainnet. A merge or a deploy alone is not done.
 | 20 | ~~[contract docs drift (solver header, Exactly repay behaviour)](done/20-contract-docs-drift.md)~~ | docs | done 2026-12-31 |
 | 19 | ~~[shapes checker: rule 9 can be satisfied by accident](done/19-shapes-rule9-gaps.md)~~ | tooling | done 2026-12-31 |
 | 18 | ~~[lens: the `ITakeFloor` check rejects valid multi-leg and multi-item orders](done/18-lens-takefloored-leg-selection.md)~~ | module + lens | done 2026-12-31 (live with the next lens deploy) |
+| 16 | ~~[solver: the live `amountOutOffset` patch writes `pricedOut[0]`, not the anchor output leg](done/16-solver-live-patch-anchor-leg.md)~~ | contract | done (live since 2026-10-15, solver v3) |
+| 17 | ~~[solver: `executeItemFill` silently ignores `minBumpBps` and `amountOutOffset`](done/17-solver-itemfill-ignored-fields.md)~~ | contract | done (live since 2026-10-15, solver v3) |
+| 28 | ~~[app: receive native RBTC from a fill (in-fill unwrap)](done/28-native-rbtc-receipts.md)~~ | contracts + app + filler | closed 2026-12-31, superseded by 30 |
+| 30 | ~~[native RBTC delivery without filler capital (NativeBalance view + solver v3)](done/30-native-delivery-no-capital.md)~~ | contracts + filler + app | done (first live RBTC fill 2026-12-09) |
 
 
 ## Open — smart contracts
 
-Solver items need a solver redeploy; the lens item a lens redeploy. Settlement is untouched by all of them except 33, which ships with the next (audited) Settlement.
+31 and 33 change Settlement and ship with the next (audited) deployment. 32 and 34 need no new contract.
 
 | # | task | layer | severity |
 | --- | --- | --- | --- |
-| 16 | [Solver: the live `amountOutOffset` patch writes `pricedOut[0]`, not the anchor output leg](16-solver-live-patch-anchor-leg.md) | contract | low |
-| 17 | [Solver: `executeItemFill` silently ignores `minBumpBps` and `amountOutOffset`](17-solver-itemfill-ignored-fields.md) | contract | low |
-| 34 | [Redeem solver v2: one treasury (the EOA), permit in the fill, redemption decoupled from the maker's token, batch redemption](34-redeem-solver-v2.md) | contract (new deploy) + filler | high (design, awaiting decisions) |
-| 32 | [Beta improvements: redemption-backed USDRIF fills (deploy `RootstockInventorySolver` + filler `redeem` strategy + tx export), RBTC/WRBTC without extra blocks or prompts (pay and receive on every path), open gaps from earlier reviews](32-beta-improvements.md) | contract (deploy) + filler + app + reporting | high (part 1), medium–low (rest) |
-| 33 | [Gasless on-chain cancel: `cancelOrdersWithSig` (audited deployment only). Contract, SDK and book library done on branch `cancel-with-sig`; workers, filler and app open](33-cancel-with-sig.md) | contract (core) + SDK + relay + book + app | feature |
+| 31 | [Zero-capital fills for orders that carry items (matchSettle delivery ledger). Built; waits for the next Settlement](31-zero-capital-item-fills.md) | contracts (core + solver) + filler | design flaw |
+| 32 | [Beta improvements. Two operator items left: the allowances reply in the grant thread, the RIF float size](32-beta-improvements.md) | operations (no code) | low |
+| 33 | [Gasless on-chain cancel: `cancelOrdersWithSig` (audited deployment only). Contract, SDK and book library merged into `next-settlement`; workers, filler and app open](33-cancel-with-sig.md) | contract (core) + SDK + relay + book + app | feature |
+| 34 | [Redeem solver v2. Live and filling since 2026-12-03; launch gate D (quote probe, fallback check) still to record](34-redeem-solver-v2.md) | verification (no code) | low |
 
 ## Open — backend / frontend
 
@@ -58,10 +61,7 @@ No contract change; none waits on a deploy.
 | 25 | [Book + filler: truncate-then-redact can leak a partial RPC key](25-redact-before-truncate.md) | backend | low |
 | 26 | [App: cap the indexer's pool fee; fix the `applyPoolFee` comment](26-app-fee-cap-and-comment.md) | frontend | low |
 | 27 | [Auction: `guard.ts` says the sandbox has no standing approvals](27-auction-guard-comment.md) | backend (docs) | low |
-| 28 | [App: receive native RBTC from a fill (in-fill unwrap)](28-native-rbtc-receipts.md) | contracts + app + filler | feature (deferred) |
 | 29 | [Filler: buy BTC from users through Money on Chain's DOC (native RBTC in)](29-doc-btc-sell-rail.md) | filler (+ app copy) | feature (planned; no deployment) |
-| 30 | [Native RBTC delivery without filler capital (NativeBalance view + solver v3)](30-native-delivery-no-capital.md) | contracts + filler + app | design flaw (planned) |
-| 31 | [Zero-capital fills for orders that carry items (matchSettle delivery ledger)](31-zero-capital-item-fills.md) | contracts (core + solver) + filler | design flaw (planned; next Settlement version) |
 
 Sources: `../REVIEW-2026-10-05-amount-mismatch.md` (03–15),
 `../SIGNATURE-VALIDATION-REVIEW.md` (01–02), the 2026-10-06 pre-merge audit (16–27,
